@@ -114,6 +114,82 @@ def test_official_results_only():
     assert youtube.select_video("consent page", query) is None
 
 
+def test_live_request_requires_a_verified_music_stream():
+    data = json.loads(page().split(" = ")[1][:-1])
+    primary = data["contents"]["twoColumnSearchResultsRenderer"]["primaryContents"]
+    video = primary["sectionListRenderer"]["contents"][0]["itemSectionRenderer"]["contents"][1]["videoRenderer"]
+    video["title"]["runs"][0]["text"] = "Live Music Radio"
+    video.pop("lengthText")
+
+    def select(query="live music"):
+        return youtube.select_video("var ytInitialData = " + json.dumps(data), query)
+
+    assert select() is None
+    video["badges"] = [{"metadataBadgeRenderer": {"style": "BADGE_STYLE_TYPE_LIVE_NOW"}}]
+    assert select() == "https://www.youtube.com/watch?v=abcdefghijk"
+    assert select("Here Comes the Sun") is None
+    video["ownerBadges"] = []
+    assert select() is None
+
+
+def test_requested_layout_only():
+    assert (
+        instant.live_music_layout("Play live music on YouTube on the right and open Antigravity on the left") == "right"
+    )
+    for suffix in [" and send mail", ", never mind", " and delete it"]:
+        assert instant.live_music_layout("play live music on left and open antigravity on right" + suffix) is None
+    assert instant.live_music_layout("play live music on left and open antigravity on left") is None
+    assert wire.native.half_rect((-1601, 0, 0, 852), "left") == (-1601, 0, -801, 852)
+    assert wire.native.half_rect((-1601, 0, 0, 852), "right") == (-801, 0, 0, 852)
+
+
+@pytest.mark.parametrize("playing", [True, False, None])
+def test_split_request_uses_two_gated_launches(monkeypatch, playing):
+    from types import SimpleNamespace
+
+    as_brain_host(monkeypatch, "windows")
+    _fake_capture(monkeypatch)
+    monkeypatch.setattr("skyfall.capture.backends.make_backend", lambda *_: SimpleNamespace(name="mss"))
+    recorder = DryRunBackend()
+    monkeypatch.setattr(backend, "live_backend", lambda: recorder)
+    calls = []
+    placements = []
+    watch = "https://www.youtube.com/watch?v=abcdefghijk"
+
+    async def place(token, screen, side, stop):
+        placements.append((token, side))
+
+    async def verify(token, url, stop, seconds):
+        assert url == watch and token == 1 and playing is not None
+        return playing
+
+    async def resolve(url):
+        assert youtube.song_query(url) == "live music"
+        return watch if playing is not None else None
+
+    async def launch(target, stop):
+        calls.append(target)
+        return len(calls), "chrome" if target == watch else "Antigravity"
+
+    monkeypatch.setattr(youtube, "resolve", resolve)
+    monkeypatch.setattr(wire.native, "launch", launch)
+    monkeypatch.setattr(wire.native, "place_window", place)
+    monkeypatch.setattr(wire.native, "check_placement", lambda token, screen, side: placements.append((token, side)))
+    monkeypatch.setattr(playback, "verify", verify)
+    monkeypatch.setattr("skyfall.server.session.get_provider", lambda *_: pytest.fail("unexpected planner"))
+    messages = []
+    s = approved(messages.append)
+    s.voice_monitor = Monitor(s.stop)
+    s.task = "Open YouTube and play live music on left side of my screen and on right side open anti-gravity."
+    assert asyncio.run(s.run()) == 0, messages
+    first = watch if playing is not None else "https://www.youtube.com/results?search_query=live+music"
+    assert calls == [first, "Antigravity"] and not recorder.posted
+    assert placements == [(1, "left"), (2, "right"), (1, "left")]
+    assert s.result.status == ("done" if playing else "issued")
+    if playing is None:
+        assert any("No verified music stream" in message for message in messages)
+
+
 @pytest.mark.parametrize(
     "request_text",
     [
@@ -214,3 +290,148 @@ def test_launch_only_rejects_unrelated_input(line):
     client.playback = True
     with pytest.raises(RuntimeError, match="requested launch"):
         asyncio.run(client.apply({"line": line}))
+
+
+def test_live_music_accepts_verified_channel_and_natural_phrasings():
+    data = json.loads(page().split(" = ")[1][:-1])
+    primary = data["contents"]["twoColumnSearchResultsRenderer"]["primaryContents"]
+    video = primary["sectionListRenderer"]["contents"][0]["itemSectionRenderer"]["contents"][1]["videoRenderer"]
+    video["title"]["runs"][0]["text"] = "Lofi Chill Beats Radio"
+    video.pop("lengthText")
+    video["badges"] = [{"metadataBadgeRenderer": {"style": "BADGE_STYLE_TYPE_LIVE_NOW"}}]
+    video["ownerBadges"] = [{"metadataBadgeRenderer": {"style": "BADGE_STYLE_TYPE_VERIFIED"}}]
+    html = "var ytInitialData = " + json.dumps(data)
+    assert youtube.select_video(html, "live music") == "https://www.youtube.com/watch?v=abcdefghijk"
+    assert youtube.select_video(html, "a live music stream") == "https://www.youtube.com/watch?v=abcdefghijk"
+    assert youtube.select_video(html, "Here Comes the Sun") is None
+
+    assert (
+        instant.live_music_layout("Open Antigravity on the right and play live music on YouTube on the left") == "left"
+    )
+    assert (
+        instant.live_music_layout("Open YouTube on the left, play live music, open Antigravity on the right") == "left"
+    )
+    assert instant.youtube_request("Open YouTube and search for live music and play it") == (
+        "https://www.youtube.com/results?search_query=live+music",
+        True,
+    )
+
+
+def test_desktop_client_reports_post_time_before_verification_sample(monkeypatch):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from PIL import Image
+    from skyfall.decide.fake import FakeDecider
+    from skyfall.providers.fake import FakeProvider
+    from skyfall.server.session import HEADER
+    from skyfall.types import DisplayGeometry
+
+    as_brain_host(monkeypatch, "windows")
+    _fake_capture(monkeypatch)
+    monkeypatch.setenv("SKYFALL_OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
+
+    screen = DisplayGeometry(1, 0, 0, 320, 200, 1)
+    monkeypatch.setattr("skyfall.capture.displays.pick_display", lambda *a, **k: screen)
+    monkeypatch.setattr("skyfall.capture.backends.make_backend", lambda *_: SimpleNamespace(name="mss"))
+
+    clicks = []
+
+    class FakeBackend:
+        name = "sendinput"
+        type_gap = 0.0
+        type_limit = 1000
+        max_type_chars = 1000
+
+        def post(self, ev):
+            if ev.kind == "mouse_down":
+                clicks.append((ev.x, ev.y))
+
+    monkeypatch.setattr(backend, "live_backend", lambda: FakeBackend())
+    monkeypatch.setattr(wire.native, "foreground", lambda: (101, SimpleNamespace(stem="chrome")))
+    monkeypatch.setattr(wire.native, "focused_control", lambda _: (101, (0, 0, 320, 200)))
+    monkeypatch.setattr(wire.native, "surface_binary", lambda: "fake-surface")
+
+    def jpeg_bytes(color):
+        buf = BytesIO()
+        Image.new("RGB", (320, 200), color).save(buf, "JPEG")
+        return buf.getvalue()
+
+    black_jpg = jpeg_bytes("black")
+    white_jpg = jpeg_bytes("white")
+
+    class FakeSurface:
+        seq = 0
+
+        @classmethod
+        async def start(cls, *args, **kwargs):
+            return cls()
+
+        async def exchange(self, event=None):
+            self.seq += 1
+            # Screen starts black, flips to white ONLY right after the click, then stays white.
+            payload = white_jpg if clicks else black_jpg
+            meta = {"type": "media.frame.meta", "data": {"seq": self.seq, "windows": 1}}
+            return [HEADER.pack(1, 0.0, self.seq) + payload, meta]
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(wire.native, "Surface", FakeSurface)
+    planner = FakeProvider(script=['click 100 100 left\ndone "clicked"\n'])
+    monkeypatch.setattr("skyfall.server.session.get_provider", lambda *_: planner)
+    monkeypatch.setattr(
+        "skyfall.server.session.get_decider",
+        lambda *_: FakeDecider({"risk": 0, "step_done": 0.9, "needs_replan": 0.05}),
+    )
+
+    messages = []
+    s = approved(messages.append)
+    s.screen = screen
+    s.voice_monitor = Monitor(s.stop)
+    s.task = "Click the video"
+    assert asyncio.run(s.run()) == 0, messages
+    assert len(planner.calls) == 1
+    assert s.result.status == "issued"
+
+
+def test_desktop_client_computes_changed_rect_when_surface_omits_it(monkeypatch):
+    from PIL import Image
+    from skyfall.types import DisplayGeometry
+
+    as_brain_host(monkeypatch, "windows")
+    s = approved()
+    s.screen = DisplayGeometry(1, 0, 0, 120, 80, 1)
+    images = [Image.new("RGB", (120, 80), "black")]
+    second = Image.new("RGB", (120, 80), "black")
+    for x in range(10, 30):
+        for y in range(20, 35):
+            second.putpixel((x, y), (255, 255, 255))
+    images.extend([images[0], second])
+    it = iter(images)
+
+    class FakeWS:
+        def __init__(self):
+            self.events = []
+
+        async def send(self, payload):
+            if isinstance(payload, str):
+                self.events.append(json.loads(payload))
+
+    ws = FakeWS()
+    client = wire.DesktopClient(s, ws)
+    client.real = False
+    client.screen = s.screen
+    client.source = type("Src", (), {"name": "test", "grab": lambda *a: next(it)})()
+    client.executor = type("Ex", (), {"held": type("H", (), {"keys": []})()})()
+
+    async def run():
+        await client.capture()
+        await client.capture()
+        await client.capture()
+
+    asyncio.run(run())
+    metas = [e["data"] for e in ws.events if e["type"] == "media.frame.meta"]
+    assert "changed_rect" not in metas[0]
+    assert metas[1]["changed_rect"] == []
+    rect = metas[2]["changed_rect"]
+    assert rect and rect[0] <= 10 and rect[1] <= 20 and rect[0] + rect[2] >= 30 and rect[1] + rect[3] >= 35

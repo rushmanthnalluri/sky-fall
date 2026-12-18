@@ -7,7 +7,7 @@ import uuid
 from contextlib import suppress
 from io import BytesIO
 
-from PIL import Image
+from PIL import Image, ImageChops
 from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
@@ -101,11 +101,13 @@ def stale(cmd, frame, latest, now):
     u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
     box = (min(x, u) - 8, min(y, v) - 8, max(x, u) + 9, max(y, v) + 9)
 
-    def pixels(f):
+    def crop(f):
         with Image.open(BytesIO(f.jpeg)) as im:
-            return im.crop(box).tobytes()
+            return im.crop(box).convert("RGB")
 
-    return pixels(frame) != pixels(latest)
+    diff = ImageChops.difference(crop(frame), crop(latest))
+    # Ignore minor JPEG re-encoding noise (1-2 LSB) when another part of the frame changed.
+    return max(max(lo, hi) for lo, hi in diff.getextrema()) > 6
 
 
 def _reported_name(name: str) -> str:

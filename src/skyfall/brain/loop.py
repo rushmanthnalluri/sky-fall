@@ -476,6 +476,8 @@ class Brain:
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
+        self._user_interrupted = False
+        self._replan_interrupted = False
         # A terminal confirmation is open, and when the last one opened and
         # closed (time.monotonic): see ANSWER_KEY and _answers_prompt.
         self._answering = False
@@ -560,6 +562,7 @@ class Brain:
             return
         if reason.startswith("user"):
             self.takeovers += 1
+            self._user_interrupted = True
             if self._target_pending:
                 # Issue #236: after the user takes over, the app a pending
                 # click may bring is never adopted, and the old target is not
@@ -568,6 +571,8 @@ class Brain:
                 self._target_pending = False
                 self._refocus_target = None
                 self._log("refocus", line="", result="pending_cleared", reason=reason)
+        elif reason in ("needs_replan", "focus_drift"):
+            self._replan_interrupted = True
         self.interrupted.set()
         self._log("interrupt", reason=reason)
 
@@ -1003,14 +1008,14 @@ class Brain:
         try:
             async with asyncio.timeout(LET_GO_TIMEOUT_S):
                 await self._let_go_before_exit(why)
-        except BaseException:
+        except (Exception, asyncio.CancelledError):
             pass  # best effort; held input is released after this either way
         if self._moving_back:
             self._moving_back = False
             try:
                 async with asyncio.timeout(1):
                     await self._release_after_stalled_move()
-            except BaseException:
+            except (Exception, asyncio.CancelledError):
                 pass  # best-effort stalled move release during teardown/cancellation
 
     async def _release_after_stalled_move(self) -> None:
@@ -2081,8 +2086,10 @@ class Brain:
         checked_seq = 0
         base = self.ring.newest()  # what the planner was shown
         base_front = self._plan_app
+        base_frontmost = self.frontmost_app()
         base_fg = base.meta.get("foreground") if base is not None else None
         base_disp = base.meta.get("display") if base is not None else None
+        last_area_check_t: float | None = None
         while True:
             await asyncio.sleep(0.1)
             if base_front is not None:
@@ -2120,16 +2127,30 @@ class Brain:
             checked_seq = f.seq
             if self._small_change(f, base):
                 continue  # a caret, a counter, the pointer: not a stale plan
-            if self._already_changing(f) and await self._same_elements(f, base):
-                # The area that changed was already changing (a video, a
-                # ticker) and accessibility sees nothing new: the plan still
-                # holds, and no frame goes to a model. A change in a new area
-                # always gets its frame asked about: a dialog drawn only in
-                # pixels, a window of another app or a table past its caps
-                # leaves the table as it was.
-                self.replans_skipped += 1
-                self._log("replan_skipped", frame_seq=f.seq, why="same elements, area already changing")
-                continue
+            if self._already_changing(f):
+                if self.elements is not None:
+                    if await self._same_elements(f, base):
+                        # The area that changed was already changing (a video, a
+                        # ticker) and accessibility sees nothing new: the plan still
+                        # holds, and no frame goes to a model. A change in a new area
+                        # always gets its frame asked about: a dialog drawn only in
+                        # pixels, a window of another app or a table past its caps
+                        # leaves the table as it was.
+                        self.replans_skipped += 1
+                        self._log("replan_skipped", frame_seq=f.seq, why="same elements, area already changing")
+                        continue
+                elif (
+                    base is not None
+                    and f.meta.get("windows") == base.meta.get("windows")
+                    and (f.width, f.height) == (base.width, base.height)
+                    and self.frontmost_app() == base_frontmost
+                    and last_area_check_t is not None
+                    and f.t - last_area_check_t < 2.0
+                ):
+                    self.replans_skipped += 1
+                    self._log("replan_skipped", frame_seq=f.seq, why="full-screen area already changing")
+                    continue
+            last_area_check_t = f.t
             plan = "; ".join(self.confirmed[-6:]) or self.task
             answers = await self._decide(
                 [dq.needs_replan()], text=f"Task: {self.task}\nPlan so far: {plan}", images=[f]
@@ -2440,6 +2461,7 @@ class Brain:
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
+        replan_retries = 0
         while turn < self.cfg.max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
@@ -2453,11 +2475,14 @@ class Brain:
                 released = self.executor.release_all()
                 if released:
                     self.print(f"released held input: {' '.join(e.describe() for e in released)}")
-                self.print("interrupted: waiting for the user to be idle for 1.5 s")
-                while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
-                    await asyncio.sleep(0.1)
                 self.interrupted.clear()
-                self.feedback.append("The user interrupted; re-check the screen before acting.")
+                self._replan_interrupted = False
+                if self._user_interrupted:
+                    self._user_interrupted = False
+                    self.print("interrupted: waiting for the user to be idle for 1.5 s")
+                    while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
+                        await asyncio.sleep(0.1)
+                    self.feedback.append("The user interrupted; re-check the screen before acting.")
             if (why := await self._wait_frames()) is not None:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
@@ -2478,6 +2503,7 @@ class Brain:
                 self._hold = asyncio.Event()
                 early = asyncio.create_task(self._early_done())
             self._turn_mutated = False
+            self._replan_interrupted = False
             self._inspected = self._showed = self._refused_turn = False
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
@@ -2564,6 +2590,17 @@ class Brain:
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
+            if (
+                self._replan_interrupted
+                and self._turn_commands == 0
+                and not self._user_interrupted
+                and replan_retries < 2
+            ):
+                replan_retries += 1
+                self.interrupted.clear()
+                self._replan_interrupted = False
+                turn -= 1
+                continue
             if self.cfg.guide and self._showed and (self._done_summary is not None or not self._inspected):
                 # Answered (or nothing more to look at): the user acts next.
                 # Nothing changed on screen, so there is nothing to verify.

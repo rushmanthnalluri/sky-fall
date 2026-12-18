@@ -424,7 +424,7 @@ class Workspace(Floating):
         self.editor.submitted.connect(self.submit)
         self.editor.textChanged.connect(self.fit_prompt)
         self.editor.document().documentLayout().documentSizeChanged.connect(self.fit_prompt)
-        self.chip = button("Preview", self.toggle_controls, "down", "chip")
+        self.chip = button("Drive", self.toggle_controls, "down", "chip")
         self.chip.setCheckable(True)
         self.chip.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         self.chip.setIconSize(QSize(14, 14))
@@ -499,6 +499,7 @@ class Workspace(Floating):
         self.mode = QComboBox()
         self.mode.setAccessibleName("Control mode")
         self.mode.addItems(["Preview", "Drive", "Background", "Guide"])
+        self.mode.setCurrentText("Drive")
         self.target = QComboBox()
         self.target.setAccessibleName("App to share")
         self.target.setMinimumContentsLength(12)
@@ -769,7 +770,6 @@ class Workspace(Floating):
         self._demo = spec == DEMO
         self.log.clear()
         self.state.setText("Ready")
-        self.mode.setCurrentIndex(0)
         self.mode.setVisible(not self._demo)
         self.mode.setEnabled(not self._demo)
         self.model.setVisible(not self._demo)
@@ -1035,7 +1035,6 @@ class Workspace(Floating):
         self.provider.setCurrentText(name)
         self.model.setText(split_spec(spec)[1])
         self.refresh_default_decider()
-        self.mode.setCurrentIndex(0)
         if not self._demo:
             self.editor.setPlainText(task)
         self.fold()
@@ -1105,7 +1104,7 @@ class Workspace(Floating):
                     self.voice_language.addItem(code, code)
                 self.voice_language.setCurrentIndex(self.voice_language.findData(code))
         except ValueError:
-            pass
+            pass  # keep default language item when saved stt_language is unrecognized
         row(pane, self.speech, self.voice_language)
         self.voice_info = label("")
         pane.addWidget(self.voice_info)
@@ -1315,6 +1314,8 @@ class Workspace(Floating):
             return
         try:
             mode = "drive" if handsfree else ("dry-run", "drive", "background", "guide")[self.mode.currentIndex()]
+            if self._demo:
+                mode = "dry-run"
             target = None if self._demo else self.target.currentData()
             if not self._demo and self.target.currentIndex() < 0:
                 raise ValueError("The selected app closed. Choose an app or the entire display again.")
@@ -1381,6 +1382,7 @@ class Workspace(Floating):
                 if mode == "guide":
                     detail = "Guide draws on-screen instructions and never posts input."
                 box = QMessageBox(self)
+                box.setOption(QMessageBox.Option.DontUseNativeDialog)
                 box.setWindowTitle("Authorize Drive" if session.live else "Share your screen?")
                 box.setTextFormat(Qt.TextFormat.PlainText)
                 dims = f"{area[2]} × {area[3]}" if area else f"{int(screen.width_pt)} × {int(screen.height_pt)}"
@@ -1394,15 +1396,17 @@ class Workspace(Floating):
                         f"Let Skyfall click and type after each spoken request on {self.display.currentText()}?"
                     )
                     detail = (
-                        f"Requests and full screen images can go to {session.destination} ({session.cfg.provider}). "
+                        f"Requests and {'selected area' if area else 'full screen'} images can go to "
+                        f"{session.destination} ({session.cfg.provider}).\n\n"
                         "Speech is transcribed locally. Nearby voices can trigger actions. "
                         + (
-                            "Acts directly without per-click prompts; close shortcuts can be answered aloud with yes or cancel. "
+                            "Skyfall acts without per-click prompts. Answer close prompts with yes or cancel."
                             if not confirmations
-                            else "Confirm risky steps is on; answer Cancel / Now prompts by voice with yes or cancel. "
+                            else "Confirm risky steps is on. Answer prompts with yes or cancel."
                         )
-                        + "Say stop, pause, or change task to followed by a new request. Say resume to continue. Sessions last up to 10 minutes with a 60-second idle limit. "
-                        "Press Esc twice or click Stop at any time."
+                        + "\n\nSay “pause” or “resume” to control a task. Say “change task to” followed by a new request. "
+                        "Sessions end after 10 minutes or 60 seconds of silence.\n\n"
+                        "To stop, say “stop”, press Esc twice or click Stop."
                     )
                 if recipe:
                     box.setWindowTitle("Local routine")
@@ -1410,16 +1414,20 @@ class Workspace(Floating):
                     detail += (
                         " Skyfall uses local controls only. If matching fails, replay stops without contacting a model."
                     )
-                box.setInformativeText(detail + session.model_disclosure() + " Skyfall minimizes during capture.")
+                disclosure = session.model_disclosure().strip()
+                box.setInformativeText(
+                    "\n\n".join(filter(None, (detail, disclosure, "Skyfall minimizes during capture.")))
+                )
                 box.setStandardButtons(QMessageBox.StandardButton.Cancel)
-                allow = box.addButton(
+                allow = QPushButton(
                     "Start Voice Drive"
                     if handsfree
                     else "Continue locally"
                     if recipe
-                    else "Share and " + self.mode.currentText().lower(),
-                    QMessageBox.ButtonRole.AcceptRole,
+                    else "Share and " + self.mode.currentText().lower()
                 )
+                allow.setObjectName("authorize")
+                box.addButton(allow, QMessageBox.ButtonRole.AcceptRole)
                 box.setDefaultButton(QMessageBox.StandardButton.Cancel)
                 box.exec()
                 if box.clickedButton() != allow:
@@ -1729,9 +1737,6 @@ class Workspace(Floating):
             else:
                 self.save_task(session.task)
             self.session = None
-            self.mode.blockSignals(True)
-            self.mode.setCurrentIndex(0)
-            self.mode.blockSignals(False)
             self.mode_changed()
             if not session.demo:
                 self.refresh_displays()

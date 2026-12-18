@@ -1149,10 +1149,11 @@ class Session:
                 and "windows.editor" in self.capabilities
                 and (mode or self.mode) == "drive"
                 and not self.target_app
-                and (media := instant.youtube_request(text))
-                and media[1]
             ):
-                intent = instant.Intent("youtube", text=media[0])
+                layout = "windows.layout" in self.capabilities and instant.live_music_layout(text)
+                media = instant.youtube_request("Play live music on YouTube" if layout else text)
+                if media and media[1]:
+                    intent = instant.Intent("youtube", text=media[0], value="Antigravity" if layout else "")
             if intent is not None and (intent.kind != "notepad" or "windows.editor" in self.capabilities):
                 return self.start_instant(text, intent, mode, decider, user=user)
         if not routine or "windows.editor" not in self.capabilities:
@@ -1396,13 +1397,17 @@ class Session:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
                 unclear_song = False
+                live_music = False
+                companion = ""
                 if intent.kind == "youtube":
-                    from ..youtube import resolve
+                    from ..youtube import is_live_music_query, resolve, song_query
 
+                    live_music = is_live_music_query(song_query(intent.text))
                     video = await resolve(intent.text)
                     if self.guard_tripped() or self.stopping:
                         raise instant.InstantError("Stopped before opening YouTube.")
                     unclear_song = video is None
+                    companion = intent.value
                     intent = instant.Intent("open", text=video or intent.text)
                 b = self.brain(decider=decider, model=NoModel())
                 # Frames held by the app: the newest is from before the hold.
@@ -1447,10 +1452,17 @@ class Session:
                         lines.append("type " + quote(intent.value))
                 else:
                     lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
+                if companion:
+                    lines.append("open " + quote(companion))
                 await self.publish_tasks()
                 await b.raw(lines)
                 if unclear_song and b.timings and not b.timings[-1].extra.get("error"):
-                    await self.emit("say", text="I opened search results. Which song and artist did you mean?")
+                    if live_music:
+                        await self.emit(
+                            "say", text="No verified music stream was found. Choose a live result on YouTube."
+                        )
+                    else:
+                        await self.emit("say", text="I opened search results. Which song and artist did you mean?")
             failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if failed or len(b.timings) < len(lines):

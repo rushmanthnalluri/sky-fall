@@ -21,14 +21,51 @@ def _words(text: str) -> tuple[str, ...]:
     return tuple(re.findall(r"[^\W_]+", plain.replace("’", "").replace("'", "")))
 
 
-def _candidate(video):
+_LIVE_MUSIC_QUERY_WORDS = frozenset(
+    {"a", "an", "the", "some", "live", "music", "stream", "streams", "radio", "channel", "video", "videos"}
+)
+
+
+def is_live_music_query(query: str) -> bool:
+    words = _words(query)
+    return "live" in words and "music" in words and set(words) <= _LIVE_MUSIC_QUERY_WORDS
+
+
+def _candidate(video, *, live=False):
     video_id = video["videoId"]
     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
         return None
-    if not any(
-        b.get("metadataBadgeRenderer", {}).get("style") == "BADGE_STYLE_TYPE_VERIFIED_ARTIST"
-        for b in video.get("ownerBadges", [])
-    ):
+    allowed_badges = (
+        {"BADGE_STYLE_TYPE_VERIFIED_ARTIST", "BADGE_STYLE_TYPE_VERIFIED"}
+        if live
+        else {"BADGE_STYLE_TYPE_VERIFIED_ARTIST"}
+    )
+    if not any(b.get("metadataBadgeRenderer", {}).get("style") in allowed_badges for b in video.get("ownerBadges", [])):
+        return None
+    if live:
+        if not any(
+            b.get("metadataBadgeRenderer", {}).get("style") == "BADGE_STYLE_TYPE_LIVE_NOW"
+            for b in video.get("badges", [])
+        ):
+            return None
+        title = _words(" ".join(r["text"] for r in video["title"]["runs"]))
+        if set(title).intersection(
+            {
+                "music",
+                "radio",
+                "songs",
+                "beats",
+                "lofi",
+                "jazz",
+                "playlist",
+                "mix",
+                "chill",
+                "ambient",
+                "classical",
+                "instrumental",
+            }
+        ):
+            return video_id, title, ()
         return None
     duration = video["lengthText"]["simpleText"]
     if not re.fullmatch(r"\d{1,2}:[0-5]\d", duration) or not int(duration.replace(":", "")):
@@ -63,6 +100,7 @@ def select_video(page: str, query: str) -> str | None:
     if not isinstance(sections, list):
         return None
     wanted = _words(query)
+    live = is_live_music_query(query)
     generic = query.casefold() in {"", "music", "songs", "some music", "some songs", "something"}
     matches = {}
     first_two = {}
@@ -75,14 +113,14 @@ def select_video(page: str, query: str) -> str | None:
             continue
         for item in items:
             try:
-                candidate = _candidate(item["videoRenderer"])
+                candidate = _candidate(item["videoRenderer"], live=live)
             except (KeyError, IndexError, TypeError, AttributeError):
                 continue
             if not candidate:
                 continue
             video_id, title, artist = candidate
             url = "https://www.youtube.com/watch?v=" + video_id
-            if generic:
+            if live or generic:
                 return url
             if wanted in (title + ("by",) + artist, artist + title, title + artist):
                 return url

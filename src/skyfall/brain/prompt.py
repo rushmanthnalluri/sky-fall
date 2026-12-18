@@ -286,7 +286,7 @@ def system_prompt(
         prompt = prompt.replace(
             _WINDOWS_SHORTCUTS.splitlines()[0],
             '- Launch apps with open "Notepad", open "Calculator", open "Paint", open "Chrome", open "Edge", '
-            'open "Firefox" or open "VS Code". Open sites with open "https://www.youtube.com/". '
+            'open "Firefox", open "Antigravity" or open "VS Code". Open sites with open "https://www.youtube.com/". '
             "Never use press win, Start search or alt+tab to launch. End the turn after open and inspect the new frame. "
             "If the app is unsupported, ask the user to open it.",
         ).replace("wait MS ", 'open "Name" or open "https://example.com"\nwait MS ', 1)

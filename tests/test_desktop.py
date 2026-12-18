@@ -288,6 +288,7 @@ def test_workspace_navigation_and_run(monkeypatch):
     widget.show()
     app.processEvents()
     assert widget.spec() != DEMO and not widget.editor.isReadOnly()
+    assert widget.mode.currentText() == widget.chip.text() == "Drive"
     assert widget.height() < 170
     assert widget.geometry().top() >= widget.screen().availableGeometry().top()
     bounds = widget.screen().availableGeometry()
@@ -332,7 +333,7 @@ def test_workspace_navigation_and_run(monkeypatch):
     assert widget.go.accessibleName() == "Review drive"
     widget.provider.setCurrentIndex(0)
     widget.provider.setCurrentText("Ollama")
-    assert widget.mode.currentIndex() == 0
+    assert widget.mode.currentText() == "Drive"
     assert widget.spec() == "ollama:custom"
     assert widget.editor.toPlainText() == "draft"
     monkeypatch.setattr(window.QMessageBox, "exec", lambda box: None)
@@ -340,6 +341,8 @@ def test_workspace_navigation_and_run(monkeypatch):
     assert widget.worker is None
 
     # Accept a simulated Preview and stop it through the floating control.
+    widget.mode.setCurrentText("Preview")
+
     # No capture, model, system hotkey or physical mouse/keyboard input.
     async def fake_run(session):
         assert not session.live
@@ -432,7 +435,21 @@ def test_workspace_navigation_and_run(monkeypatch):
     with monkeypatch.context() as handsfree:
         widget_screen = widget.display.currentData()
         handsfree.setattr(window, "drive", voice_drive)
-        handsfree.setattr(window.QMessageBox, "exec", lambda box: dialogs.append(box.informativeText()))
+
+        def inspect_dialog(box):
+            from PySide6.QtGui import QPalette
+
+            palette = box.palette()
+            palette.setColor(QPalette.ColorRole.Window, "#202020")
+            box.setPalette(palette)
+            box.ensurePolished()
+            body = box.findChild(window.QLabel, "qt_msgbox_informativelabel")
+            assert box.palette().window().color().lightness() > 230
+            assert body.palette().windowText().color().lightness() < 100
+            assert box.defaultButton() == box.button(box.StandardButton.Cancel)
+            dialogs.append(box.informativeText())
+
+        handsfree.setattr(window.QMessageBox, "exec", inspect_dialog)
         handsfree.setenv("SKYFALL_LMSTUDIO_BASE_URL", "https://review.example/hidden")
         widget.review_box.setChecked(True)
         widget.review_model.setText("lmstudio:review")
@@ -453,7 +470,7 @@ def test_workspace_navigation_and_run(monkeypatch):
         assert len(dialogs) == 2
         assert [r[1] for r in widget.records[:2]] == ["zoom in", "scroll down"]
         assert widget.editor.toPlainText() == "draft\nhello"
-        assert widget.mode.currentIndex() == 0 and widget.session is None
+        assert widget.mode.currentText() == "Drive" and widget.session is None
     widget.log.setPlainText("Old plan")
     widget.editor.setPlainText("New task")
     assert widget.state.text() == "Previous activity"

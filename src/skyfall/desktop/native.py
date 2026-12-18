@@ -262,6 +262,7 @@ def launch_spec(name):
         ({"firefox", "mozilla firefox"}, "Mozilla Firefox/firefox.exe", True),
         ({"brave", "brave browser"}, "BraveSoftware/Brave-Browser/Application/brave.exe", True),
         ({"vs code", "vscode", "visual studio code", "code"}, "Microsoft VS Code/Code.exe", False),
+        ({"antigravity", "anti-gravity", "anti gravity", "google antigravity"}, "Antigravity/Antigravity.exe", False),
         ({"spotify"}, "Spotify/Spotify.exe", False),
     ]
     for aliases, relative, browser in apps:
@@ -274,7 +275,7 @@ def launch_spec(name):
             if folder == "APPDATA" and key != "spotify":
                 continue
             path = Path(root) / relative
-            if key in {"vs code", "vscode", "visual studio code", "code"} and folder == "LOCALAPPDATA":
+            if not browser and key != "spotify" and folder == "LOCALAPPDATA":
                 path = Path(root) / "Programs" / relative
             if path.is_file():
                 return [str(path), *([name] if web else [])], {path.name.casefold()}
@@ -322,6 +323,56 @@ async def launch(name, stop):
             if not stop.stopped and foreground()[0] == token:
                 return token, path.stem
     raise RuntimeError("Could not verify the app in the foreground. No keys were sent.")
+
+
+def opposite(side):
+    return {"left": "right", "right": "left"}[side]
+
+
+def half_rect(work, side):
+    left, top, right, bottom = work
+    mid = (left + right) // 2
+    return {"left": (left, top, mid, bottom), "right": (mid, top, right, bottom)}[side]
+
+
+def _placement(token, screen, side):
+    import win32api
+    import win32gui
+    import win32process
+
+    hwnd = token >> 32
+    if not win32gui.IsWindow(hwnd) or win32process.GetWindowThreadProcessId(hwnd)[1] != token & 0xFFFFFFFF:
+        raise RuntimeError("The launched window changed. Layout stopped.")
+    bounds = (int(screen.x), int(screen.y), int(screen.x + screen.width_pt), int(screen.y + screen.height_pt))
+    monitor = win32api.GetMonitorInfo(win32api.MonitorFromPoint(bounds[:2], 0))
+    if monitor["Monitor"] != bounds:
+        raise RuntimeError("Display changed. Select the display again.")
+    return hwnd, half_rect(monitor["Work"], side)
+
+
+def check_placement(token, screen, side):
+    import win32gui
+
+    hwnd, expected = _placement(token, screen, side)
+    if any(abs(a - b) > 10 for a, b in zip(win32gui.GetWindowRect(hwnd), expected)):
+        raise RuntimeError(f"The window did not fit the {side} half of the display.")
+
+
+async def place_window(token, screen, side, stop):
+    import win32con
+    import win32gui
+
+    hwnd, (x, y, right, bottom) = _placement(token, screen, side)
+    if stop.stopped or foreground()[0] != token:
+        raise RuntimeError("Focus changed before layout. Stopped.")
+    if win32gui.GetWindowPlacement(hwnd)[1] == win32con.SW_SHOWMAXIMIZED:
+        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        await asyncio.sleep(0.2)
+    if stop.stopped or foreground()[0] != token:
+        raise RuntimeError("Focus changed before layout. Stopped.")
+    win32gui.SetWindowPos(hwnd, 0, x, y, right - x, bottom - y, win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE)
+    await asyncio.sleep(0.25)
+    check_placement(token, screen, side)
 
 
 def focused_control(token):

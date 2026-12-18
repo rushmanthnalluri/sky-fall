@@ -13,7 +13,7 @@ import secrets
 from types import SimpleNamespace
 import uuid
 
-from PIL import Image
+from PIL import Image, ImageChops
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
@@ -37,6 +37,36 @@ def proof_ok(token, nonce, data):
     return isinstance(reply, str) and hmac.compare_digest(
         reply.encode(), owner_proof(token, OWNER_BRAIN_ROLE, nonce).encode()
     )
+
+
+MIN_AREA_PX = 32
+
+
+def map_widget_rect_to_display(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    widget_w: int,
+    widget_h: int,
+    screen,
+) -> tuple[int, int, int, int] | None:
+    """Map local overlay drag coordinates onto physical/point display coordinates."""
+    if widget_w <= 0 or widget_h <= 0 or screen is None or screen.width_pt <= 0 or screen.height_pt <= 0:
+        return None
+    lx0 = max(0.0, min(float(widget_w), min(x0, x1)))
+    ly0 = max(0.0, min(float(widget_h), min(y0, y1)))
+    lx1 = max(0.0, min(float(widget_w), max(x0, x1)))
+    ly1 = max(0.0, min(float(widget_h), max(y0, y1)))
+    gx = round(screen.x + lx0 * screen.width_pt / widget_w)
+    gy = round(screen.y + ly0 * screen.height_pt / widget_h)
+    gr = round(screen.x + lx1 * screen.width_pt / widget_w)
+    gb = round(screen.y + ly1 * screen.height_pt / widget_h)
+    w = max(0, min(round(screen.x + screen.width_pt) - gx, gr - gx))
+    h = max(0, min(round(screen.y + screen.height_pt) - gy, gb - gy))
+    if w < MIN_AREA_PX or h < MIN_AREA_PX:
+        return None
+    return int(gx), int(gy), int(w), int(h)
 
 
 def crop_frame_to_area(
@@ -76,6 +106,8 @@ class DesktopClient:
         self.frames = {}
         self.launch_target = None
         self.playback = False
+        self.music_side = None
+        self.music_window = None
         self.surface = None
         self.monitor = None
         self.executor = None
@@ -98,6 +130,7 @@ class DesktopClient:
         self._uncertain_kind = ""
         self._uncertain_line = ""
         self.step_index = 0
+        self._posted_at = None
 
     async def send(self, kind, **data):
         await self.ws.send(
@@ -113,7 +146,8 @@ class DesktopClient:
         screen = self.screen
         self.real = not s.demo and self.source.name == "mss"
         if s.live and s.mode == "drive" and not (s.demo or s.recipe or s.target):
-            media = instant.youtube_request(s.task)
+            self.music_side = instant.live_music_layout(s.task)
+            media = instant.youtube_request("Play live music on YouTube" if self.music_side else s.task)
             intent = instant.match(s.task, platform="windows")
             if media:
                 self.launch_target, self.playback = media
@@ -143,7 +177,8 @@ class DesktopClient:
             ],
             capabilities=["draw", "windows.editor", "ax.elements", "routines"]
             + (["routines.local"] if s.recipe else [])
-            + (["windows.launch"] if self.launch_target else []),
+            + (["windows.launch"] if self.launch_target else [])
+            + (["windows.layout"] if self.music_side else []),
             owner_nonce=nonce,
             owner_proof=owner_proof(token, OWNER_APP_ROLE, nonce),
         )
@@ -231,6 +266,21 @@ class DesktopClient:
             meta["region"] = [round(geometry.x), round(geometry.y), round(geometry.width_pt), round(geometry.height_pt)]
         with Image.open(BytesIO(payload)) as im:
             w, h = im.size
+        prev = self.frames.get(self.seq - 1)
+        if (
+            not self.launch_target
+            and s.live
+            and meta.get("changed_rect") is None
+            and prev
+            and (prev.width, prev.height) == (w, h)
+        ):
+            if prev.jpeg == payload:
+                meta["changed_rect"] = []
+            else:
+                with Image.open(BytesIO(prev.jpeg)) as old_im, Image.open(BytesIO(payload)) as new_im:
+                    diff = ImageChops.difference(old_im.convert("RGB"), new_im.convert("RGB"))
+                    bbox = diff.convert("L").point(lambda v: 255 if v > 8 else 0).getbbox()
+                meta["changed_rect"] = [bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]] if bbox else []
         self.frames[self.seq] = Frame(payload, w, h, self.clock.now(), self.seq, geometry)
         self.frames.pop(self.seq - 80, None)
         if s.stop.stopped:
@@ -325,7 +375,10 @@ class DesktopClient:
             line = item["line"]
             exact = line == "open " + instant.quote(self.launch_target)
             watch = self.playback and re.fullmatch(r'open "https://www\.youtube\.com/watch\?v=[A-Za-z0-9_-]{11}"', line)
-            if self.mutations or item.get("element") or not (exact or watch):
+            allowed = (not self.mutations and (exact or watch)) or (
+                self.music_side and self.mutations == 1 and self.music_window and line == 'open "Antigravity"'
+            )
+            if item.get("element") or not allowed:
                 raise RuntimeError("Only the requested launch is allowed.")
         verb = item["line"].split(maxsplit=1)[0]
         checked = verb in ("click", "double", "press", "type", "focus")
@@ -442,6 +495,7 @@ class DesktopClient:
 
     async def post(self, item):
         s = self.s
+        self._posted_at = None
         if item.get("mode") != s.mode or s.stop.stopped:
             raise ValueError("Wrong mode or cancelled.")
         frame = self.frames.get(item.get("frame_seq"))
@@ -487,11 +541,26 @@ class DesktopClient:
             raise ValueError("Use Background for single-app actions.")
         if cmd.verb == "open":
             launched_at = self.clock.now()
+            first_verified = self.verified
             self.bound, app = await native.launch(cmd.args["text"], s.stop)
+            self._posted_at = self.clock.now()
             self._bound_seq = self.seq
             self.mutations += 1
             self.verified = not (cmd.args["text"]).startswith(("https:", "http:"))
-            if self.real and self.playback and cmd.args["text"] != self.launch_target:
+            if self.music_side:
+                if self.mutations == 1:
+                    self.music_window = self.bound
+                elif self.bound == self.music_window:
+                    raise RuntimeError("The second launch did not open a separate window.")
+                if self.real:
+                    side = self.music_side if self.mutations == 1 else native.opposite(self.music_side)
+                    await native.place_window(self.bound, self.screen, side, s.stop)
+                    if self.mutations == 2:
+                        native.check_placement(self.music_window, self.screen, self.music_side)
+                        s("Both windows positioned on the selected display.")
+                if self.mutations == 2:
+                    self.verified = first_verified
+            if self.real and self.playback and self.mutations == 1 and cmd.args["text"] != self.launch_target:
                 from .playback import verify as verify_playback
 
                 self.verified = await verify_playback(
@@ -517,6 +586,7 @@ class DesktopClient:
         result = await self.executor.execute(cmd, frame)
         if result.error:
             raise RuntimeError(result.error)
+        self._posted_at = result.posted_t if result.posted_t is not None else self.clock.now()
         if cmd.verb in MUTATING:
             self.mutations += 1
             self.verified = False
@@ -546,6 +616,7 @@ class DesktopClient:
         )
         if reply["cmd_id"] != item["cmd_id"] or not reply["ok"]:
             raise RuntimeError(reply.get("error") or "The app refused the action.")
+        self._posted_at = self.clock.now()
         self.mutations += 1
         self.verified = False
         return reply.get("observed", {})
@@ -598,9 +669,10 @@ class DesktopClient:
                             results=[dict(cmd_id=item["cmd_id"], at=self.clock.now(), ok=False, error="input refused")],
                         )
                         raise
+                    at = self._posted_at if self._posted_at is not None else self.clock.now()
                     await self.send(
                         "computer.command.results",
-                        results=[dict(cmd_id=item["cmd_id"], at=self.clock.now(), ok=True, observed=observed)],
+                        results=[dict(cmd_id=item["cmd_id"], at=at, ok=True, observed=observed)],
                     )
                     if s.live:
                         refresh = 0
@@ -642,6 +714,8 @@ class DesktopClient:
                     raise RuntimeError("No action was carried out. The model returned no usable steps.")
                 if not s.live:
                     status = "done" if s.demo else "previewed" if s.mode == "dry-run" else "guided"
+                elif self.music_side and self.mutations != 2:
+                    raise RuntimeError("The requested layout was not completed.")
                 elif not self.mutations or (self.asked and self.last_said.rstrip().endswith("?")):
                     status = "asked"
                 else:

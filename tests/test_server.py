@@ -645,3 +645,25 @@ def test_session_create_rejects_malformed_displays(display):
             await session.close()
 
     asyncio.run(run())
+
+
+def test_stale_tolerates_minor_jpeg_noise_but_rejects_real_change():
+    from io import BytesIO
+    from PIL import Image
+
+    def custom_frame(seq, color):
+        buf = BytesIO()
+        Image.new("RGB", (64, 64), color).save(buf, "JPEG")
+        return HEADER.pack(1, float(seq), seq) + buf.getvalue()
+
+    s = Session(Config())
+    try:
+        s.media(custom_frame(1, (100, 100, 100)))
+        old = s.ring.newest()
+        cmd = parse_line("click 32 32")
+        s.media(custom_frame(2, (102, 101, 99)))
+        assert not stale(cmd, old, s.ring.newest(), old.t + 2)
+        s.media(custom_frame(3, (255, 0, 0)))
+        assert stale(cmd, old, s.ring.newest(), old.t + 2)
+    finally:
+        s.tasks.close()

@@ -288,6 +288,39 @@ def windows_request(text: str) -> str:
     return _POLITE.sub("", re.sub(r"^(?:hello|halo|hi|hey)[, !]+", "", text.strip(), flags=re.I))
 
 
+def live_music_layout(text: str) -> str | None:
+    """Return the music side only for an explicit two-window request."""
+    if not text.isprintable() or withdrawn(text) or len(text) > 300:
+        return None
+    request = windows_request(text).casefold().rstrip(" .!?")
+    request = re.sub(r"[, ]+", " ", request).removesuffix(" please")
+    side = r"(?:(?:on|to|in) )?(?:the |my )?(left|right)(?: side| half)?(?: of (?:(?:my|the) )?(?:screen|display|monitor))?"
+    app = r"(?:(?:open|launch|start|put) )?(?:google )?anti[ -]?gravity(?: app)?"
+    music_verb = (
+        r"(?:(?:search(?: for)? (?:some |a )?live music(?: (?:stream|radio|video))? (?:and )?(?:then )?)?"
+        r"(?:play|stream|put on) (?:some |a )?live music(?: (?:stream|radio|video))?(?: on you ?tube)?)"
+    )
+    music = r"(?:(?:open|launch|start|go to) )?(?:you ?tube(?:\.com)? (?:(?:and )?(?:then )?)?)?" + music_verb
+    music_clauses = (
+        music + " " + side,
+        side + " " + music,
+        r"(?:open|launch|start|go to) you ?tube " + side + r" (?:and )?(?:then )?" + music_verb,
+    )
+    app_clauses = (side + " " + app, app + " " + side)
+    sep = r" (?:and (?:then )?|then )?"
+    for first in music_clauses:
+        for tail in app_clauses:
+            match = re.fullmatch(first + sep + tail, request)
+            if match and match[1] != match[2]:
+                return match[1]
+    for first in app_clauses:
+        for tail in music_clauses:
+            match = re.fullmatch(first + sep + tail, request)
+            if match and match[1] != match[2]:
+                return match[2]
+    return None
+
+
 def youtube_request(text: str) -> tuple[str, bool] | None:
     """Return a fixed-origin search URL and whether playback was requested."""
     from urllib.parse import urlencode
@@ -296,28 +329,39 @@ def youtube_request(text: str) -> tuple[str, bool] | None:
     if withdrawn(text) or not text.isprintable():
         return None
     request = re.sub(r",?\s+please$", "", windows_request(text).rstrip(" .?!"), flags=re.I)
-    match = re.fullmatch(
+    if re.fullmatch(r"play (?:some |a )?live music(?: (?:stream|radio|video))?", request, re.I):
+        request += " on YouTube"
+    search_and_play = re.fullmatch(
         r"(?:(?:open|launch|start|go to)\s+)?you\s*tube(?:\.com)?[, ]+(?:and\s+)?(?:then\s+)?"
-        r"(play|search(?: for)?|find)\s+(.+)",
+        r"(?:search(?:\s+for)?|find)\s+(.+?)[, ]+(?:and\s+)?(?:then\s+)?play(?:\s+(?:it|that|the\s+(?:song|track|video|stream)))?(?:\s+on\s+you\s*tube)?",
         request,
         re.I,
-    ) or re.fullmatch(r"(play|search(?: for)?|find)\s+(.+?)\s+on\s+you\s*tube", request, re.I)
-    if not match:
-        return None
-    query = match[2].strip()
+    )
+    if search_and_play:
+        action, query = "play", search_and_play[1].strip()
+    else:
+        match = re.fullmatch(
+            r"(?:(?:open|launch|start|go to)\s+)?you\s*tube(?:\.com)?[, ]+(?:and\s+)?(?:then\s+)?"
+            r"(play|search(?: for)?|find)\s+(.+)",
+            request,
+            re.I,
+        ) or re.fullmatch(r"(play|search(?: for)?|find)\s+(.+?)\s+on\s+you\s*tube", request, re.I)
+        if not match:
+            return None
+        action, query = match[1].casefold(), match[2].strip()
 
     if (
         not query
         or len(query) > 140
         or redact(query) != query
         or re.search(
-            r"(?i)\b(?:and (?:then|send|type|open|delete|post|share)|do not|don't|cancel|stop|instead|password|passcode)\b|https?://",
+            r"(?i)\b(?:and (?:then|send|type|open|delete|post|share|on (?:the )?(?:left|right))|do not|don't|cancel|stop|instead|password|passcode)\b|https?://",
             query,
         )
     ):
         return None
     url = "https://www.youtube.com/results?" + urlencode({"search_query": query})
-    return url, match[1].casefold() == "play"
+    return url, action == "play"
 
 
 def match(

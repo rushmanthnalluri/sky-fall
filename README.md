@@ -403,7 +403,7 @@ To keep inference local, check that every enabled endpoint is on your computer, 
 
 ## Safety
 
-- **Safe defaults:** CLI starts in `--dry-run`; Windows workspace defaults to `Preview`; headless Rust clients default to `dry-run` and refuse `drive`.
+- **Default modes** — The Windows workspace starts in **Drive** and asks for authorization before controlling your computer. Choose **Preview** to inspect a plan without sending input. The CLI starts in `--dry-run`. Headless Rust clients default to `dry-run` and refuse `drive`.
 - **Confirmations.** Keep the default confirmation checks enabled for actions such as sending, deleting, paying and entering credentials. The CLI supports an explicit `--no-confirm` override. Review the target and proposed input before approving anything.
 - **Emergency stop.** Use the [platform shortcut](#install) for your session. Physical input interrupts Drive. The headless Linux client refuses Background when the stop monitor is unavailable.
 - **Masking limits.** Native clients rely on accessibility data supplied by apps. Custom-drawn fields, images and unsupported controls can hide sensitive text from detection. Use pinned masks or exclude sensitive apps. The standalone Python capture path does not provide the Windows native helper’s guarantees.

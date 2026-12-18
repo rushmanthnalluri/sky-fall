@@ -1,5 +1,13 @@
 QWidget { color:#1b1c20; font-family:"Segoe UI"; font-size:14px; }
 QWidget#root, QWidget#page, QScrollArea, QScrollArea > QWidget > QWidget, QLabel { background:transparent; border:0; }
+QMessageBox, QInputDialog { background-color:#f8fafc; color:#182235; }
+QMessageBox QLabel, QInputDialog QLabel { color:#28364b; background:transparent; }
+QMessageBox QLabel#qt_msgbox_label { color:#142035; font-size:16px; font-weight:600; }
+QMessageBox QLabel#qt_msgbox_informativelabel { color:#344258; }
+QMessageBox QPushButton, QInputDialog QPushButton { min-width:72px; padding:7px 14px; }
+QMessageBox QPushButton#authorize { background:#1858bc; color:white; border-color:#1858bc; }
+QMessageBox QPushButton#authorize:hover { background:#134895; }
+QMessageBox QPushButton#authorize:focus { border:2px solid #102d64; }
 QFrame#shell { background:rgba(251,252,254,248); border:1px solid rgba(255,255,255,240); border-radius:28px; }
 QFrame#panel { background:rgba(250,251,253,250); border:1px solid white; border-radius:20px; }
 QFrame#capsule { background:rgba(250,251,254,238); border:1px solid rgba(255,255,255,216); border-radius:16px; }

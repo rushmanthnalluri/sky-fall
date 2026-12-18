@@ -545,3 +545,35 @@ def test_a_change_stamped_with_the_dispatch_time_still_counts_as_a_change():
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("submit the form"))
     assert result.status == "done" and result.turns == 1 and len(provider.calls) == 1
+
+
+def test_internal_replan_interrupt_does_not_claim_user_interrupted_or_burn_empty_turn():
+    from skyfall.providers.fake import FakeProvider
+
+    class ReplanThenDone(FakeProvider):
+        def __init__(self, brain_ref):
+            super().__init__()
+            self.brain_ref = brain_ref
+            self.calls = []
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            self.calls.append(messages)
+            if len(self.calls) == 1:
+                self.brain_ref[0].interrupt("needs_replan")
+                await asyncio.sleep(0)
+                return
+            yield 'done "finished"\n'
+
+    brain, _, _, _ = _live(
+        "",
+        decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+        max_turns=1,
+        early_done_threshold=None,
+    )
+    provider = ReplanThenDone([brain])
+    brain.provider = provider
+    brain.user_idle = lambda: 0.0  # would spin for 1.5 s if treated as a user takeover
+    result = asyncio.run(brain.run("open live music"))
+    assert result.status == "done" and result.turns == 1
+    assert len(provider.calls) == 2
+    assert "The user interrupted" not in provider.calls[1][1].content
