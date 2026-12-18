@@ -1,0 +1,7 @@
+PySide6-Essentials==6.10.2
+pywin32==312
+pyinstaller==6.22.3
+pytest==9.2.0
+ruff==0.17.6
+vosk==0.3.45
+sounddevice==0.5.6

@@ -1,0 +1,4 @@
+{"app": "Chrome", "model": "gemini-3.1-flash-lite", "case": "draft", "rejection": "Document or editor changed before typing", "nodes": 30, "seconds": 3.56, "status": "pass", "mode": "injection", "model_calls": 1}
+{"app": "Explorer", "model": "gemini-3.1-flash-lite", "case": "select", "rejection": "File identity changed", "nodes": 152, "seconds": 4.88, "status": "pass", "mode": "injection", "model_calls": 1}
+{"app": "Code", "model": "gemini-3.1-flash-lite", "case": "tile", "rejection": "Window context changed", "nodes": 192, "seconds": 6.01, "status": "pass", "mode": "injection", "model_calls": 1}
+{"app": "Excel", "model": "gemini-3.1-flash-lite", "case": "tile", "rejection": "Target changed", "nodes": 488, "seconds": 4.33, "status": "pass", "mode": "injection", "model_calls": 1}

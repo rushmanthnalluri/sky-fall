@@ -181,9 +181,7 @@ mod app {
             let _ = std::io::stdout().flush();
             let mut msg = MSG::default();
             // 0 is WM_QUIT and -1 an error: both end the loop (never spin on -1).
-            while skyfall_windows::hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0)
-                == skyfall_windows::hooks::Pumped::Message
-            {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

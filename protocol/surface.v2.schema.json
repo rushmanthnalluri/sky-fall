@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Skyfall helper request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "session",
+    "v",
+    "seq",
+    "hwnd",
+    "pid",
+    "started",
+    "op"
+  ],
+  "properties": {
+    "session": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "v": {
+      "const": 2
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "hwnd": {
+      "type": "integer"
+    },
+    "pid": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "started": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "op": {
+      "enum": [
+        "observe",
+        "set_text",
+        "focus",
+        "select",
+        "invoke",
+        "shortcut",
+        "click",
+        "hover",
+        "drag",
+        "scroll"
+      ]
+    },
+    "id": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "text": {
+      "type": "string",
+      "maxLength": 8192
+    },
+    "point": {
+      "type": "array",
+      "items": { "type": "integer" },
+      "minItems": 6,
+      "maxItems": 6
+    },
+    "hold": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1500
+    }
+  }
+}

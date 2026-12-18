@@ -1,0 +1,20 @@
+{"app": "Chrome", "model_calls": 0, "nodes": 31, "seconds": 3.09, "status": "pass"}
+{"app": "Explorer", "model_calls": 0, "nodes": 151, "seconds": 4.16, "status": "pass"}
+{"app": "Code", "model_calls": 0, "nodes": 36, "seconds": 2.92, "status": "pass"}
+{"app": "Excel", "model_calls": 0, "nodes": 487, "seconds": 2.78, "status": "pass"}
+{"app": "Chrome", "model_calls": 0, "nodes": 31, "seconds": 3.14, "status": "pass"}
+{"app": "Explorer", "model_calls": 0, "nodes": 151, "seconds": 3.47, "status": "pass"}
+{"app": "Code", "model_calls": 0, "nodes": 36, "seconds": 2.75, "status": "pass"}
+{"app": "Excel", "model_calls": 0, "nodes": 485, "seconds": 2.81, "status": "pass"}
+{"app": "Chrome", "model_calls": 0, "nodes": 31, "seconds": 3.02, "status": "pass"}
+{"app": "Explorer", "model_calls": 0, "nodes": 152, "seconds": 3.75, "status": "pass"}
+{"app": "Code", "model_calls": 0, "nodes": 36, "seconds": 2.83, "status": "pass"}
+{"app": "Excel", "model_calls": 0, "nodes": 487, "seconds": 3.2, "status": "pass"}
+{"app": "Chrome", "model_calls": 0, "status": "failed", "error": "RuntimeError"}
+{"app": "Explorer", "model_calls": 0, "nodes": 154, "seconds": 3.48, "status": "pass"}
+{"app": "Code", "model_calls": 0, "nodes": 38, "seconds": 2.56, "status": "pass"}
+{"app": "Excel", "model_calls": 0, "nodes": 487, "seconds": 3.41, "status": "pass"}
+{"app": "Chrome", "model_calls": 0, "nodes": 31, "seconds": 3.09, "status": "pass"}
+{"app": "Explorer", "model_calls": 0, "nodes": 154, "seconds": 3.86, "status": "pass"}
+{"app": "Code", "model_calls": 0, "nodes": 36, "seconds": 2.7, "status": "pass"}
+{"app": "Excel", "model_calls": 0, "nodes": 486, "seconds": 3.09, "status": "pass"}

@@ -1,0 +1,1 @@
+﻿PASS: native OCR, password and pinned masks, excluded app, PID reuse, exact input, no-op

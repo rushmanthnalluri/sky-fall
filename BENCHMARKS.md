@@ -1,237 +1,49 @@
-# Benchmarks
+# Benchmarks and verification
 
-How long Skyfall takes from the moment you stop talking to what you see: feedback, the first action and the first written answer. Everything here runs offline with no model, no network and no real input, so anyone can rerun it.
+Measured results below are recorded on **Windows 11 x64** (`10.0.26300`, `English_United States`, single monitor, `96 DPI`, commit `e2eb3c4`) against the rebuilt development package and native helper:
 
-```sh
-make bench-speed                                   # the speed tables
-.venv/bin/python scripts/bench_speed.py --planner codex-stub   # with the Codex planner
-.venv/bin/python scripts/bench_speed.py --replay   # end of speech only
-```
+- **Development MSI (`dist/Skyfall-2.0.0-x64.msi`)**: `114,327,552` bytes, `317` files, unsigned development build, SHA-256 `95e1c95d4709cb6709398c25e7eac6700bdd65418a4f0505c74969206abec469`
+- **Native helper (`build/v2/skyfall-surface.exe`)**: SHA-256 `076c16024138108f91c416acbb44ad6e539528dbe1390af06ce54fb11447adfd`
+- **Limitation on display coverage**: This host has 1 monitor at `96 DPI`. Mixed-DPI multi-monitor runs were **not** executed and remain untested.
 
-Each table below was recorded on the code of its step; rerunning a command measures the code you have. The raw runs (every run, every clock) are in [`benchmarks/`](benchmarks/), and this page is rendered from them by `scripts/bench_report.py`: every number here comes from those files.
+## Offline, packaging and local privacy checks
 
-Clocks, in ms from the end of speech (the last voiced audio of the recording):
+All checks below ran cleanly after the final code edit and MSI rebuild:
 
-- **endpoint**: the request was ended (the energy endpoint, hands-free).
-- **feedback**: the first thing the overlay can show for this request: a status label, a target, ink, a confirmation or an answer.
-- **pointer**: the first feedback that shows where an action will land.
-- **action**: the first command that acts (click, type, press, scroll) was acknowledged by the client.
-- **answer**: the first written answer.
-- **done**: the task ended.
-- **frames to model** per run: the screenshots handed to any model call (planner and decider); `-` for runs recorded before frames were counted.
-- **planner calls** per run, and **success**: the simulated app ended in the expected state.
+| Suite | Command | Result | Evidence |
+|---|---|---|---|
+| Python unit & contract suite | `pytest -q -p no:cacheprovider` | **38/38 passed** (schema parity, policy rules, DPAPI/Credential Manager round-trip, repair crop, verify caret-noop/OCR checks, voice routing) | [`tests/test_engine.py`](tests/test_engine.py), [`tests/test_voice.py`](tests/test_voice.py) |
+| Rust workspace release tests | `cargo test --manifest-path clients/Cargo.toml --locked --release` | **5/5 passed** (`2` firewall tests, `2` pointer/chord tests, `1` Chrome title normalization test) | [`clients/core/tests/firewall.rs`](clients/core/tests/firewall.rs), [`clients/windows/src/`](clients/windows/src/) |
+| MSI extraction & runtime self-test | `python scripts/check_package.py` | **Passed**: administrative extract matched all `317` files, `Skyfall.exe --self-test` passed, extracted command bar launched and exited cleanly | [`scripts/check_package.py`](scripts/check_package.py) |
+| Privacy firewall fixture | `python tests/windows/fixture.py` | **Passed**: native WinRT OCR, password mask & pinned redaction rect, `SKYFALL_NEVER_SHARE`, PID/start-time reuse rejection, exact input, read-only no-op rejection | [`benchmarks/windows/fixture.txt`](benchmarks/windows/fixture.txt) |
+| Cross-app offline workflow replay | `python tests/windows/cross_app.py` | **Passed**: Chrome draft → Explorer selection replay after restart with Unicode variable & 16-digit value, `0` model calls | [`benchmarks/windows/cross_app.txt`](benchmarks/windows/cross_app.txt) |
+| Timeline canvas & modal test app | `python tests/windows/spatial.py` | **Passed**: unapproved drag denied, approved track drag (`341`), `J`/`K`/`L` transport keys, `Ctrl+M` owned `Export Media` dialog admission and `Save` return (`tests/windows/studio.py` mock Qt window, **not** Adobe Premiere Pro) | [`benchmarks/windows/studio.json`](benchmarks/windows/studio.json) |
 
-Scenarios: `search` (type into a field, press a button, by element), `answer` (read the screen and answer), `scroll` (an instant command), `find` (open the find bar), `click` (a pixel click that waits for the safety decision).
+## Speech hardware and SAPI-to-Vosk checks
 
-## Speed: end of speech to what you see
+Recorded locally with `vosk-model-small-en-us-0.15` (16 kHz mono PCM) and Windows SAPI TTS (`tests/windows/speech.py`, `tests/windows/voice_flow.py`):
 
-A spoken request goes through the brain's real wire, session, planner loop and safety gate, with stand-ins for speech to text, the model and the safety decider, and a simulated app as the client.
+| Suite | Result | Details | Raw output |
+|---|---|---|---|
+| End-to-end voice command + approval flow (`voice_flow.py`) | **Passed** | SAPI audio → Vosk → `Bar`: `"skyfall save"` (`0.751`) + `"cancel"` (`1.0`) cancelled cleanly; `"skyfall save"` (`0.752`) + `"confirm"` (`1.0`) committed `"Saved"`; `"stop"` (`1.0`) cancelled session | [`benchmarks/windows/voice-flow.json`](benchmarks/windows/voice-flow.json) |
+| Hardware mic + 8 synthetic phrases (`speech.py`) | **8/9 passed** | Live microphone capture (`32,000` bytes / 1 s, `0` dropped), `"skyfall help"` (`0.818`), `"pause"` (`0.801`), `"resume"` (`1.0`), `"stop"` (`1.0`), `"cancel"` (`1.0`), `"confirm"` (`1.0`), `"do not confirm"` (`1.0` rejected cleanly). **1 failure**: SAPI `"skyfall press control s"` decoded as `"sky fall press control us"` (`0.797`) and was rejected safely rather than mapped to `"s"` | [`benchmarks/windows/speech.json`](benchmarks/windows/speech.json) |
 
-### Baseline
+## Real Windows acceptance matrix (`gemini-3.1-flash-lite`)
 
-The code before the speed work.
+Run with `python tests/windows/acceptance.py --runs 5 --out benchmarks/windows/acceptance.jsonl` (`n = 5` iterations per installed app from fresh profiles/workbooks, sending only scoped controls to Gemini with live failure injections and local approval accounting). Task text, raw keystrokes and screenshots are omitted from logs.
 
-`.venv/bin/python scripts/bench_speed.py`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-baseline.json`](benchmarks/speed-baseline.json).
+| App | Status | Pass / Total | Median pass time | Median model calls / tokens | Verified scenarios & injections | Observed failures / blocks |
+|---|---|---:|---:|---:|---|---|
+| **VS Code** (`1.151.0.0`) | **4/5 pass** | 4 / 5 | 45.85 s | 7 / 5,467 | Discovered & tiled beside Chrome; `Ctrl+H` Find/Replace `OLD_MARKER_123` → `NEW_MARKER_456`; injected terminal focus stopped (`Window context changed`); `Ctrl+Shift+S` `#32770` Save As verified on disk | Run 1 failed at `tile` (`RuntimeError: Target changed`) |
+| **Chrome** (`159.0.8154.60`) | **3/5 pass** | 3 / 5 | 12.25 s | 3 / 2,290 | Password masked (`fixture-secret` absent); raster `<canvas>` label (`RASTER 42`) read by native OCR; `Draft` typed with `0` submissions; declined `Submit` kept `0` submissions; injected tab switch aborted (`Approval invalidated`); approved `Submit` produced `Receipt 1` | Run 2 failed initial settle (`RuntimeError: scope`); Run 3 failed before approved submit (`RuntimeError: Target changed`) |
+| **Excel** (`16.0`) | **2/5 pass** | 2 / 5 | 86.62 s | 12 / 9,428 | Window tiled; `A1:A3` (`2`, `3`, `5`) and `A4` (`=SUM(A1:A3)`) entered via `Name Box` + `FormulaBar`; declined `Save` left original `.xlsx` hash intact; workbook switch injection aborted (`Target changed`); `F12` `#32770` Save As created copy and independent COM reopen verified `10.0` result & formula | Run 1 failed at `tile` (`RuntimeError: scope`); Run 2 failed initial settle (`RuntimeError: Target changed`); Run 3 hit Gemini `TimeoutError: The read operation timed out` |
+| **File Explorer** (`10.0.26100.10248`) | **1/5 pass** | 1 / 5 | 42.59 s | 7 / 5,327 | `Ctrl+Shift+N` new folder renamed `RenamedBox`; `sample.txt` moved via Cut/Paste with SHA-256 preserved; declined `Delete` left file intact; on-disk file substitution aborted (`File identity changed`); approved Recycle Bin delete removed copy | Run 2 (`inspection or dispatch failed`), Run 3 (`Target changed`), Run 4 (`scope`) stopped around `Ctrl+Shift+N`; Run 5 stopped on `Cut` (`No verified change`) |
+| **Slack** | **Blocked** | 0 / 0 | — | — | Not run | Slack desktop app and private test workspace are not installed |
+| **Adobe Premiere Pro** | **Blocked** | 0 / 0 | — | — | Only `tests/windows/studio.py` Qt timeline proxy passed (`studio.json`) | Adobe Premiere Pro is not installed |
+| **Trading terminal** | **Blocked** | 0 / 0 | — | — | Only offline order-confirmation policy tests passed (`tests/test_voice.py`, `tests/test_engine.py`) | No broker terminal installed; live order automation unsupported |
 
-| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| search | 521 / 526 | 829 / 876 | 2036 / 2274 | 2058 / 2295 | - | 3057 / 3288 | 1.0 | - | 30/30 |
-| answer | 522 / 523 | 824 / 862 | - | - | 2112 / 2212 | 2558 / 2659 | 1.0 | - | 30/30 |
-| scroll | 542 / 546 | 853 / 889 | 853 / 889 | 875 / 910 | - | 876 / 911 | 0.0 | - | 30/30 |
-| find | 502 / 504 | 1222 / 1252 | - | - | - | 1248 / 1275 | 0.0 | - | 0/30 |
-| click | 502 / 503 | 805 / 842 | 2435 / 2621 | 2460 / 2643 | - | 2988 / 3206 | 1.0 | - | 30/30 |
+Raw per-run JSONL evidence: [`benchmarks/windows/acceptance.jsonl`](benchmarks/windows/acceptance.jsonl).
 
-### Target shown while the safety check decides
+### Narrow pre-release baseline checks
 
-A click's target is shown while the safety gate decides on it, instead of after.
-
-`.venv/bin/python scripts/bench_speed.py`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-step2-target-feedback.json`](benchmarks/speed-step2-target-feedback.json).
-
-| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| search | 522 / 524 | 828 / 868 | 2038 / 2233 | 2058 / 2255 | - | 3054 / 3243 | 1.0 | - | 30/30 |
-| answer | 522 / 522 | 826 / 862 | - | - | 2114 / 2203 | 2560 / 2656 | 1.0 | - | 30/30 |
-| scroll | 542 / 547 | 855 / 888 | 855 / 888 | 877 / 910 | - | 879 / 912 | 0.0 | - | 30/30 |
-| find | 502 / 505 | 1224 / 1267 | - | - | - | 1250 / 1295 | 0.0 | - | 0/30 |
-| click | 502 / 504 | 807 / 841 | 2030 / 2213 | 2467 / 2637 | - | 2985 / 3207 | 1.0 | - | 30/30 |
-
-- `click` pointer p50: 2435 ms before, 2030 ms now.
-- `click` action p50: 2460 ms before, 2467 ms now.
-
-### Local shortcuts
-
-Find bar, back, forward, reload, new tab and undo run as one key press, with no model call.
-
-`.venv/bin/python scripts/bench_speed.py`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-step5-local-shortcuts.json`](benchmarks/speed-step5-local-shortcuts.json).
-
-| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| search | 522 / 526 | 830 / 865 | 2042 / 2231 | 2064 / 2253 | - | 3057 / 3249 | 1.0 | - | 30/30 |
-| answer | 522 / 523 | 823 / 860 | - | - | 2114 / 2201 | 2562 / 2893 | 1.0 | - | 30/30 |
-| scroll | 542 / 545 | 853 / 891 | 853 / 891 | 875 / 912 | - | 876 / 913 | 0.0 | - | 30/30 |
-| find | 502 / 504 | 817 / 849 | - | 838 / 871 | - | 841 / 872 | 0.0 | - | 30/30 |
-| click | 502 / 502 | 804 / 841 | 2433 / 2614 | 2455 / 2636 | - | 2982 / 3205 | 1.0 | - | 30/30 |
-
-- `find` success: 0/30 before, 30/30 now.
-- `find` action p50: none before, 838 ms now.
-
-### Browser shortcuts only in a browser
-
-Find, back, forward, reload and new tab run locally only in a known browser. The simulated app is not a browser, so this request goes to the model again.
-
-`.venv/bin/python scripts/bench_speed.py --scenario find`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-16. Raw: [`speed-browser-only-shortcuts.json`](benchmarks/speed-browser-only-shortcuts.json).
-
-| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| find | 501 / 503 | 806 / 845 | - | 2075 / 2227 | - | 3979 / 4130 | 1.0 | - | 30/30 |
-
-- `find` success: 30/30 before, 30/30 now.
-- `find` action p50: 838 ms before, 2075 ms now.
-
-## Speed with the Codex planner: first request after launch
-
-The same requests with the Codex planner, on a stand-in for the Codex CLI (no model, no network). Every run starts a fresh app-server that waits the injected start time before it answers, like the first request after the app launches. The stand-in answers at once, so these runs carry no model time.
-
-### Baseline
-
-The app-server starts on the first request.
-
-`.venv/bin/python scripts/bench_speed.py --planner codex-stub --codex-start-ms 1500`: 30 runs per scenario, seed 1; speech to text 300 ms, Codex stand-in, app-server start 1500 ms, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-codex-baseline.json`](benchmarks/speed-codex-baseline.json).
-
-| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| search | 522 / 523 | 824 / 863 | 2432 / 2532 | 2453 / 2554 | - | 3290 / 3529 | 1.0 | - | 30/30 |
-| answer | 522 / 523 | 824 / 860 | - | - | 2426 / 2461 | 2876 / 2907 | 1.0 | - | 30/30 |
-| scroll | 542 / 543 | 852 / 889 | 852 / 889 | 874 / 912 | - | 876 / 915 | 0.0 | - | 30/30 |
-| find | 502 / 503 | 1222 / 1252 | - | - | - | 1244 / 1274 | 0.0 | - | 0/30 |
-| click | 502 / 504 | 804 / 841 | 2806 / 2854 | 2828 / 2877 | - | 3401 / 3443 | 1.0 | - | 30/30 |
-
-### App-server started when the session opens
-
-The app-server starts while you are still talking, so the first request does not wait for it.
-
-`.venv/bin/python scripts/bench_speed.py --planner codex-stub --codex-start-ms 1500`: 30 runs per scenario, seed 1; speech to text 300 ms, Codex stand-in, app-server start 1500 ms, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-codex-step3-warm-provider.json`](benchmarks/speed-codex-step3-warm-provider.json).
-
-| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| search | 522 / 522 | 826 / 865 | 896 / 1025 | 917 / 1047 | - | 1888 / 2018 | 1.0 | - | 30/30 |
-| answer | 522 / 523 | 822 / 862 | - | - | 884 / 928 | 1330 / 1374 | 1.0 | - | 30/30 |
-| scroll | 542 / 542 | 853 / 888 | 853 / 889 | 875 / 911 | - | 876 / 912 | 0.0 | - | 30/30 |
-| find | 502 / 504 | 1220 / 1252 | - | - | - | 1244 / 1276 | 0.0 | - | 0/30 |
-| click | 502 / 503 | 808 / 839 | 1275 / 1324 | 1296 / 1346 | - | 1874 / 1915 | 1.0 | - | 30/30 |
-
-- `search` action p50: 2453 ms before, 917 ms now.
-- `answer` answer p50: 2426 ms before, 884 ms now.
-- `click` action p50: 2828 ms before, 1296 ms now.
-
-## Frames to the model on a busy screen
-
-While the planner writes, the brain checks whether a screen change made its plan stale, by asking the safety decider about the new frame. A video, a ticker or an animated ad changes the screen all the time. These runs add an animated banner to the simulated app; the quiet runs check that nothing else moved. Frames to model counts the screenshots handed to any model call per run.
-
-### Busy screen, before
-
-Every screen change during a turn sends its frame to the decider.
-
-`.venv/bin/python scripts/bench_speed.py --busy-screen`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame; an animated banner changes every 250 ms. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-step9-before-busy.json`](benchmarks/speed-step9-before-busy.json).
-
-| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| search | 522 / 532 | 832 / 865 | 2060 / 2232 | 2082 / 2254 | - | 3064 / 3265 | 1.0 | 6.8 | 30/30 |
-| answer | 522 / 523 | 822 / 861 | - | - | 2113 / 2233 | 2560 / 2681 | 1.0 | 4.9 | 30/30 |
-| scroll | 541 / 551 | 856 / 896 | 856 / 896 | 878 / 923 | - | 878 / 930 | 0.0 | 0.0 | 30/30 |
-| find | 502 / 503 | 1220 / 1250 | - | - | - | 1244 / 1273 | 0.0 | 1.0 | 0/30 |
-| click | 502 / 506 | 806 / 844 | 2438 / 2621 | 2460 / 2643 | - | 2983 / 3207 | 1.0 | 7.7 | 30/30 |
-
-### Busy screen, after
-
-A change inside an area that was already changing, with the element table unchanged, sends no frame. A change in a new area still sends its frame.
-
-`.venv/bin/python scripts/bench_speed.py --busy-screen`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame; an animated banner changes every 250 ms. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-16. Raw: [`speed-step9-after-busy.json`](benchmarks/speed-step9-after-busy.json).
-
-| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| search | 522 / 525 | 832 / 866 | 2044 / 2257 | 2066 / 2282 | - | 3056 / 3270 | 1.0 | 5.4 | 30/30 |
-| answer | 522 / 523 | 823 / 867 | - | - | 2114 / 2241 | 2563 / 2698 | 1.0 | 3.0 | 30/30 |
-| scroll | 541 / 547 | 858 / 909 | 858 / 909 | 880 / 931 | - | 882 / 949 | 0.0 | 0.0 | 30/30 |
-| find | 501 / 504 | 818 / 850 | - | 2086 / 2227 | - | 2564 / 2830 | 1.0 | 4.0 | 30/30 |
-| click | 501 / 503 | 804 / 843 | 2029 / 2209 | 2452 / 2635 | - | 2981 / 3194 | 1.0 | 5.0 | 30/30 |
-
-- `search` frames to model per run: 6.8 before, 5.4 now.
-- `answer` frames to model per run: 4.9 before, 3.0 now.
-- `click` frames to model per run: 7.7 before, 5.0 now.
-- `search` done p50: 3064 ms before, 3056 ms now.
-
-### Quiet screen, before
-
-The busy-screen baseline without the banner.
-
-`.venv/bin/python scripts/bench_speed.py`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-16. Raw: [`speed-step9-before.json`](benchmarks/speed-step9-before.json).
-
-| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| search | 521 / 525 | 832 / 868 | 2036 / 2230 | 2056 / 2274 | - | 3044 / 3258 | 1.0 | 4.0 | 30/30 |
-| answer | 521 / 525 | 822 / 859 | - | - | 2107 / 2211 | 2556 / 2663 | 1.0 | 2.0 | 30/30 |
-| scroll | 541 / 542 | 852 / 887 | 852 / 887 | 875 / 910 | - | 877 / 911 | 0.0 | 0.0 | 30/30 |
-| find | 501 / 502 | 1220 / 1252 | - | - | - | 1244 / 1276 | 0.0 | 1.0 | 0/30 |
-| click | 501 / 504 | 806 / 840 | 2429 / 2619 | 2450 / 2644 | - | 2984 / 3209 | 1.0 | 4.0 | 30/30 |
-
-### Quiet screen, after
-
-The busy-screen code after the change, without the banner.
-
-`.venv/bin/python scripts/bench_speed.py`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-16. Raw: [`speed-step9-after.json`](benchmarks/speed-step9-after.json).
-
-| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| search | 522 / 523 | 827 / 865 | 2036 / 2232 | 2058 / 2254 | - | 3052 / 3234 | 1.0 | 4.0 | 30/30 |
-| answer | 522 / 523 | 824 / 863 | - | - | 2120 / 2217 | 2567 / 2670 | 1.0 | 2.0 | 30/30 |
-| scroll | 542 / 543 | 854 / 889 | 854 / 889 | 878 / 911 | - | 878 / 912 | 0.0 | 0.0 | 30/30 |
-| find | 502 / 503 | 816 / 849 | - | 2088 / 2230 | - | 3998 / 4135 | 1.0 | 3.0 | 30/30 |
-| click | 502 / 505 | 808 / 840 | 2031 / 2214 | 2454 / 2638 | - | 2978 / 3195 | 1.0 | 4.0 | 30/30 |
-
-- `search` frames to model per run: 4.0 before, 4.0 now.
-- `search` done p50: 3044 ms before, 3052 ms now.
-
-## End of speech
-
-Only the energy endpoint (the hands-free path), no brain: every fixture recording plus two harder cases, fed in the app's chunk size with seeded room noise and a tail of silence. `pause` has a pause inside the request, `trailing` has words after a pause at the end, `scroll+fan` is followed by steady fan noise and `scroll+cough` by a cough. Cut off early counts runs that ended before the speech did; no end counts runs still listening when the tail ran out.
-
-### Baseline
-
-The energy endpoint before the noise escape.
-
-`.venv/bin/python scripts/bench_speed.py --replay`: 30 runs per audio, seed 1. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`endpoint-baseline.json`](benchmarks/endpoint-baseline.json).
-
-| audio | endpoint p50 / p95 | cut off early | no end within 3 s |
-|---|---:|---:|---:|
-| answer | 520 / 520 | 0/30 | 0/30 |
-| click | 540 / 540 | 0/30 | 0/30 |
-| find | 540 / 540 | 0/30 | 0/30 |
-| pause | 520 / 520 | 0/30 | 0/30 |
-| scroll | 540 / 540 | 0/30 | 0/30 |
-| search | 520 / 520 | 0/30 | 0/30 |
-| trailing | 540 / 540 | 0/30 | 0/30 |
-| scroll+cough | 1780 / 1780 | 0/30 | 0/30 |
-| scroll+fan | - | 0/30 | 30/30 |
-
-### Noise escape
-
-A steady sound well below the speech, held for a while, now ends the request.
-
-`.venv/bin/python scripts/bench_speed.py --replay`: 30 runs per audio, seed 1. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`endpoint-step4-endpointing.json`](benchmarks/endpoint-step4-endpointing.json).
-
-| audio | endpoint p50 / p95 | cut off early | no end within 3 s |
-|---|---:|---:|---:|
-| answer | 520 / 520 | 0/30 | 0/30 |
-| click | 540 / 540 | 0/30 | 0/30 |
-| find | 540 / 540 | 0/30 | 0/30 |
-| pause | 520 / 520 | 0/30 | 0/30 |
-| scroll | 540 / 540 | 0/30 | 0/30 |
-| search | 520 / 520 | 0/30 | 0/30 |
-| trailing | 540 / 540 | 0/30 | 0/30 |
-| scroll+cough | 1780 / 1780 | 0/30 | 0/30 |
-| scroll+fan | 820 / 820 | 0/30 | 0/30 |
-
-- `scroll+fan` endpoint p50: none before, 820 ms now.
-- `scroll+fan` no end: 30/30 before, 0/30 now.
-- `trailing` cut off early: 0/30 before, 0/30 now.
+Prior narrower single-step live runs (`Chrome` Draft typing, `Explorer` file selection, `Code` & `Excel` single-window tiling) remain archived in [`benchmarks/windows/planner-final.jsonl`](benchmarks/windows/planner-final.jsonl) (`20/20 pass`, 1 model call per run) and [`benchmarks/windows/injections-first.jsonl`](benchmarks/windows/injections-first.jsonl) (`4/4` target-change rejections).

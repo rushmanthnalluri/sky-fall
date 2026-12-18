@@ -1,0 +1,55 @@
+﻿[
+  {
+    "case": "hardware_capture",
+    "status": "pass",
+    "bytes": 32000
+  },
+  {
+    "case": "synthesized skyfall help",
+    "decoded": "sky fall help",
+    "confidence": 0.817512,
+    "status": "pass"
+  },
+  {
+    "case": "synthesized skyfall press control s",
+    "decoded": "sky fall press control us",
+    "confidence": 0.797376,
+    "status": "failed"
+  },
+  {
+    "case": "synthesized pause",
+    "decoded": "pause",
+    "confidence": 0.800915,
+    "status": "pass"
+  },
+  {
+    "case": "synthesized resume",
+    "decoded": "resume",
+    "confidence": 1.0,
+    "status": "pass"
+  },
+  {
+    "case": "synthesized stop",
+    "decoded": "stop",
+    "confidence": 1.0,
+    "status": "pass"
+  },
+  {
+    "case": "synthesized cancel",
+    "decoded": "cancel",
+    "confidence": 1.0,
+    "status": "pass"
+  },
+  {
+    "case": "synthesized confirm",
+    "decoded": "confirm",
+    "confidence": 1.0,
+    "status": "pass"
+  },
+  {
+    "case": "synthesized do not confirm",
+    "decoded": "do not confirm",
+    "confidence": 1.0,
+    "status": "pass"
+  }
+]

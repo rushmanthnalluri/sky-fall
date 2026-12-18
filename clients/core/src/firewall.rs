@@ -1,5 +1,4 @@
 //! Local only. Reject malformed rules, and filter matching accessibility data as well as pixels.
-use crate::privacy::AxNode;
 
 type Rect = [i64; 4];
 
@@ -18,11 +17,14 @@ impl Policy {
                 .into_string()
                 .map_err(|_| format!("invalid {key}"))
         }
-        Self::parse(
-            &value("SKYFALL_REDACT_RECTS")?,
-            &value("SKYFALL_NEVER_SHARE")?,
-            &value("SKYFALL_SCAN_TEXT")?,
-        )
+        let mask_nums = value("SKYFALL_MASK_NUMBERS")?;
+        let scan_text = value("SKYFALL_SCAN_TEXT")?;
+        let scan = match (mask_nums.as_str(), scan_text.as_str()) {
+            ("", "") | ("0", "") | ("", "0") | ("0", "0") => "",
+            ("1", "") | ("", "1") | ("1", "1") | ("1", "0") | ("0", "1") => "1",
+            _ => return Err("invalid text scan option".into()),
+        };
+        Self::parse(&value("SKYFALL_REDACT_RECTS")?, &value("SKYFALL_NEVER_SHARE")?, scan)
     }
 
     pub fn parse(regions: &str, apps: &str, scan: &str) -> Result<Self, String> {
@@ -72,6 +74,10 @@ impl Policy {
             .map(|r| map(r.map(|n| n as f64), region, frame))
             .collect()
     }
+
+    pub fn scan_text(&self, text: &str) -> bool {
+        sensitive_with(text, self.scan)
+    }
 }
 
 pub fn map(r: [f64; 4], region: [f64; 4], frame: [u32; 2]) -> Rect {
@@ -87,13 +93,25 @@ pub fn map(r: [f64; 4], region: [f64; 4], frame: [u32; 2]) -> Rect {
     [x, y, w, h]
 }
 
+fn scan_env_enabled() -> bool {
+    std::env::var("SKYFALL_MASK_NUMBERS").as_deref() == Ok("1")
+        || std::env::var("SKYFALL_SCAN_TEXT").as_deref() == Ok("1")
+}
+
 pub fn sensitive(text: &str) -> bool {
+    sensitive_with(text, scan_env_enabled())
+}
+
+pub fn sensitive_with(text: &str, scan_numbers: bool) -> bool {
     let lower = text.to_ascii_lowercase();
     if ["sk-", "ghp_", "aiza", "bearer "]
         .iter()
         .any(|prefix| lower.contains(prefix))
     {
         return true;
+    }
+    if !scan_numbers {
+        return false;
     }
     let mut digits = 0;
     for c in text.chars() {
@@ -107,112 +125,4 @@ pub fn sensitive(text: &str) -> bool {
         }
     }
     false
-}
-
-pub fn protected(node: &AxNode) -> bool {
-    node.secure
-        || [&node.title, &node.label, &node.id, &node.value, &node.placeholder]
-            .into_iter()
-            .flatten()
-            .any(|s| sensitive(s))
-}
-
-pub fn masks(nodes: &[AxNode], out: &mut Vec<Rect>) -> Result<(), String> {
-    collect_masks(nodes, out, true)
-}
-
-pub fn password_masks(nodes: &[AxNode], out: &mut Vec<Rect>) -> Result<(), String> {
-    collect_masks(nodes, out, false)
-}
-
-fn collect_masks(nodes: &[AxNode], out: &mut Vec<Rect>, scan: bool) -> Result<(), String> {
-    for node in nodes {
-        if node.secure || (scan && protected(node)) {
-            if node.rect[2] <= 0 || node.rect[3] <= 0 {
-                return Err("protected field without bounds".into());
-            }
-            out.push(node.rect);
-        } else {
-            collect_masks(&node.children, out, scan)?;
-        }
-    }
-    Ok(())
-}
-
-pub fn hide(nodes: &mut [AxNode], pins: &[Rect]) {
-    for n in nodes {
-        let [x, y, w, h] = n.rect;
-        if pins.iter().any(|&[a, b, c, d]| {
-            x < a.saturating_add(c) && a < x.saturating_add(w) && y < b.saturating_add(d) && b < y.saturating_add(h)
-        }) {
-            // Containers can span the whole frame. Drop the entire subtree rather than leak a label.
-            n.secure = true;
-        } else {
-            hide(&mut n.children, pins);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn password_masking_does_not_require_text_scanning() {
-        let mut field = AxNode {
-            secure: true,
-            rect: [10, 20, 30, 40],
-            ..Default::default()
-        };
-        let root = AxNode {
-            title: Some("sk-example".into()),
-            children: vec![field.clone()],
-            ..Default::default()
-        };
-        let mut out = vec![];
-        password_masks(&[root], &mut out).unwrap();
-        assert_eq!(out, vec![field.rect]);
-        field.rect[2] = 0;
-        assert!(password_masks(&[field], &mut out).is_err());
-    }
-
-    #[test]
-    fn pins_hide_elements_on_every_partially_covered_pixel() {
-        let policy = Policy::parse("-99,21,20,20", "", "").unwrap();
-        let pins = policy.mapped([-100., 20., 200., 200.], [100, 100]);
-        assert_eq!(pins, [[0, 0, 11, 11]]);
-        let mut nodes = [[0, 0, 1, 1], [10, 10, 1, 1], [11, 10, 1, 1], [10, 11, 1, 1]].map(|rect| AxNode {
-            rect,
-            ..Default::default()
-        });
-        hide(&mut nodes, &pins);
-        assert_eq!(nodes.map(|n| n.secure), [true, true, false, false]);
-    }
-
-    #[test]
-    fn pins_crossing_the_capture_origin_cover_the_visible_edge() {
-        assert_eq!(
-            map([-1., -1., 2., 2.], [0., 0., 600., 400.], [300, 200]),
-            [-1, -1, 2, 2]
-        );
-    }
-
-    #[test]
-    fn local_masks() {
-        for text in [
-            "sk-example",
-            "ghp_example",
-            "AIzaExample",
-            "BEARER example",
-            "1234 5678 9012 3456",
-        ] {
-            assert!(sensitive(text));
-        }
-        assert!(!sensitive("hello world"));
-        let p = Policy::parse("-90,24,50,120;0,0,5,5", "Calendar,notes.exe", "1").unwrap();
-        assert!(p.deny("CALENDAR.exe") && p.deny("Notes") && !p.deny("notepad"));
-        assert_eq!(p.mapped([-100., 20., 200., 200.], [100, 100])[0], [5, 2, 25, 60]);
-        for invalid in ["", "1,2,3", "1,2,3,0", "1,2,-3,4", "x,0,2,2"] {
-            assert!(Policy::parse(&format!("{invalid};1,1,1,1"), "", "").is_err());
-        }
-    }
 }

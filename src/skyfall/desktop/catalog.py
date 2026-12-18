@@ -1,0 +1,120 @@
+import ctypes as c
+import os
+import time
+import winreg
+from pathlib import Path
+
+import pywintypes
+import win32api
+import win32com.client
+import win32con
+import win32gui as gui
+import win32process
+
+from skyfall.runtime.surface import identity
+
+
+def discover():
+    result = {}
+    for root in ("APPDATA", "PROGRAMDATA"):
+        for link in (Path(os.environ[root]) / "Microsoft/Windows/Start Menu/Programs").rglob("*.lnk"):
+            result[(link.stem, str(link))] = "link"
+    for hive in [winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE]:
+        for view in [winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY]:
+            try:
+                with winreg.OpenKey(
+                    hive, r"Software\Microsoft\Windows\CurrentVersion\App Paths", 0, view | winreg.KEY_READ
+                ) as key:
+                    for i in range(winreg.QueryInfoKey(key)[0]):
+                        try:
+                            name = winreg.EnumKey(key, i)
+                            path = Path(os.path.expandvars(winreg.QueryValue(key, name).strip('"')))
+                            if path.suffix.lower() == ".exe" and path.is_absolute() and path.is_file():
+                                result[(path.stem, str(path))] = "exe"
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    for item in win32com.client.Dispatch("Shell.Application").NameSpace("shell:AppsFolder").Items():
+        if "!" in item.Path:
+            result[(item.Name, item.Path)] = "packaged"
+    return result
+
+
+def launch(entry):
+    kind = discover()[entry]
+    os.startfile("shell:AppsFolder\\" + entry[1] if kind == "packaged" else entry[1])
+
+
+def activate(binding):
+    h = binding["hwnd"]
+    if identity(h)[0] != binding:
+        raise RuntimeError("App restarted")
+    if gui.GetForegroundWindow() != h:
+        fg = gui.GetForegroundWindow()
+        u = c.windll.user32
+        cur_tid = win32api.GetCurrentThreadId()
+        fg_tid = win32process.GetWindowThreadProcessId(fg)[0] if fg else 0
+        t_tid = win32process.GetWindowThreadProcessId(h)[0]
+        attached_fg = bool(fg_tid and fg_tid != cur_tid and u.AttachThreadInput(cur_tid, fg_tid, True))
+        attached_t = bool(t_tid and t_tid != cur_tid and t_tid != fg_tid and u.AttachThreadInput(cur_tid, t_tid, True))
+        try:
+            gui.BringWindowToTop(h)
+            gui.SetForegroundWindow(h)
+        except pywintypes.error as exc:
+            raise RuntimeError("Windows refused activation") from exc
+        finally:
+            if attached_t:
+                u.AttachThreadInput(cur_tid, t_tid, False)
+            if attached_fg:
+                u.AttachThreadInput(cur_tid, fg_tid, False)
+    # SetForegroundWindow can finish asynchronously across input queues.
+    for _ in range(25):
+        if gui.GetForegroundWindow() == h and identity(h)[0] == binding:
+            return
+        time.sleep(0.04)
+    raise RuntimeError("Select the target window to continue")
+
+
+def visible_bounds(h):
+    rect = (c.c_long * 4)()
+    if c.windll.dwmapi.DwmGetWindowAttribute(c.c_void_p(h), 9, c.byref(rect), 16) != 0:
+        raise RuntimeError("DWM bounds unavailable")
+    return tuple(rect)
+
+
+def tile(binding, side):
+    activate(binding)
+    h = binding["hwnd"]
+    l, t, r, b = win32api.GetMonitorInfo(win32api.MonitorFromWindow(h, 2))["Work"]
+    mid = (l + r) // 2
+    if side == "left":
+        r = mid
+    elif side == "right":
+        l = mid
+    else:
+        raise ValueError("Unknown zone")
+    if gui.GetWindowPlacement(h)[1] == win32con.SW_SHOWMAXIMIZED:
+        gui.ShowWindow(h, win32con.SW_RESTORE)
+    activate(binding)
+    target = (l, t, r, b)
+    tolerance = max(3, round(4 * c.windll.user32.GetDpiForWindow(c.c_void_p(h)) / 96))
+
+    def matches():
+        return max(abs(a - b) for a, b in zip(visible_bounds(h), target, strict=True)) <= tolerance
+
+    if matches():
+        raise RuntimeError("Already in this position")
+    outer = gui.GetWindowRect(h)
+    x, y, end, bottom = [a + o - v for a, o, v in zip(target, outer, visible_bounds(h), strict=True)]
+    gui.SetWindowPos(h, 0, x, y, end - x, bottom - y, win32con.SWP_NOZORDER)
+    deadline = time.monotonic() + 2
+    stable = 0
+    while time.monotonic() < deadline:
+        if identity(h)[0] != binding or gui.GetForegroundWindow() != h:
+            raise RuntimeError("Target changed during resize")
+        stable = stable + 1 if matches() else 0
+        if stable >= 2:
+            return
+        time.sleep(0.04)
+    raise RuntimeError(f"App rejected bounds {visible_bounds(h)} expected {target}")

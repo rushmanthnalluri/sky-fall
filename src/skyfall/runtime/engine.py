@@ -1,0 +1,337 @@
+import re
+import threading
+import time
+from pathlib import Path
+
+from skyfall.desktop.catalog import activate, tile
+from skyfall.desktop.store import vault
+from skyfall.desktop.verify import guard, verify
+from skyfall.workflows.steps import record, resolve
+
+from .policy import decide
+from .surface import excluded, gui, identity
+
+SPATIAL = {"click", "hover", "drag", "scroll"}
+
+
+def locate(obs, op, args):
+    if not obs["image"]:
+        raise RuntimeError("Spatial input requires inspected pixels")
+    x, y = args.get("x", args.get("x1")), args.get("y", args.get("y1"))
+    a, b = args.get("x2", args.get("dx", 0)), args.get("y2", args.get("dy", 0))
+    w, h = obs["region"][2:]
+    if not 0 <= x < w or not 0 <= y < h or op == "drag" and not (0 <= a < w and 0 <= b < h):
+        raise RuntimeError("Outside target")
+
+    def contains(n):
+        l, t, r, d = n["rect"]
+        return l <= x < l + r and t <= y < t + d and n["name"]
+
+    hits = sorted(filter(contains, obs["nodes"]), key=lambda n: n["rect"][2] * n["rect"][3])
+    label = hits[0]["name"] if hits else "Unlabeled region"
+    return {
+        "id": -1,
+        "role": 0,
+        "aid": "",
+        "name": label,
+        "rect": [max(0, x - 65), max(0, y - 45), 130, 90],
+    }, [x, y, a, b, int(args.get("button") == "right"), args.get("count", 1)]
+
+
+def explorer_identity(binding,nodes):
+    # Resolve only visible, local Explorer items. Keep file IDs inside the process.
+    import pythoncom
+    import win32com.client
+    pythoncom.CoInitialize()
+    try:
+        matches=[w for w in win32com.client.Dispatch("Shell.Application").Windows() if int(w.HWND)==binding["hwnd"]]
+        if len(matches)!=1:raise RuntimeError("Cannot bind Explorer folder")
+        folder=matches[0].Document.Folder
+        base=Path(folder.Self.Path)
+        if not base.is_absolute() or str(base).startswith("\\\\"):raise RuntimeError("Unsupported folder")
+        visible={n["name"] for n in nodes if n["role"]==50007}
+        result={}
+        for item in folder.Items():
+            if item.Name in visible:
+                path=Path(item.Path)
+                if path.parent!=base:raise RuntimeError("File outside bound folder")
+                st=path.lstat()
+                result[str(path)]=(st.st_dev,st.st_ino,st.st_ctime_ns,st.st_size)
+        return result
+    finally:pythoncom.CoUninitialize()
+
+class Engine:
+    def __init__(self, surface, scope, approve, planner=None):
+        self.surface = surface
+        self.scope = {b["hwnd"]: (b, identity(b["hwnd"])[1]) for b in scope}
+        if any(excluded(app) or identity(b["hwnd"])[0] != b for b, app in self.scope.values()):
+            raise RuntimeError("Invalid or excluded scope")
+        self.approve = approve
+        self.planner = planner
+        self.private = False
+        self.owners={}
+        self.paused = threading.Event()
+        self.targets = {i: b for i, (b, _) in enumerate(self.scope.values(), 1)}
+
+    def observe(self, b):
+        if self.scope[b["hwnd"]][0] != b:
+            raise RuntimeError("Window outside session")
+        if self.surface.cancelled.is_set():
+            raise RuntimeError("Cancelled")
+        activate(b)
+        obs = self.surface.ask(b)
+        if Path(self.scope[b["hwnd"]][1]).name=="explorer.exe":
+            obs["files"]=explorer_identity(b,obs["nodes"])
+        guard(b)
+        return obs
+
+    def perform(self, b, obs, op, args, secret=False):
+        guard(b)
+        if (
+            obs["binding"] != b
+            or self.scope[b["hwnd"]][0] != b
+            or obs["session"] != self.surface.nonce
+            or obs["seq"] != self.surface.seq
+        ):
+            raise RuntimeError("Expired observation")
+        app = self.scope[b["hwnd"]][1]
+        node = next((n for n in obs["nodes"] if n["id"] == args.get("id")), None)
+        point = None
+        if op in SPATIAL:
+            node, point = locate(obs, op, args)
+        if "files" in obs and explorer_identity(b,obs["nodes"])!=obs["files"]:raise RuntimeError("File identity changed")
+        decision = decide(app, op, args, node, secret)
+        context = " ".join(
+            n["name"]
+            for n in obs["nodes"]
+            if n["name"] and (n["source"] == "ocr" or n["role"] in (50000, 50020))
+        )
+        financial = re.search(
+            r"\b(buy|sell|order ticket|submit order|close position|transfer funds|pay now|place order)\b",
+            context,
+            re.IGNORECASE,
+        )
+        if financial and decision == "allow" and op not in ("focus", "hover", "tile"):
+            decision = "confirm"
+        if decision in ("deny", "handoff"):
+            raise RuntimeError("Protected or unsupported action. Choose another control or switch windows.")
+        if op == "set_text" and decision == "allow" and not secret:
+            # Do not reuse volatile tree indexes after network latency. Require one identical
+            # editor in the same native document context, then consume its fresh grant.
+            fresh = self.surface.ask(b)
+            guard(b)
+            hits = [
+                n
+                for n in fresh["nodes"]
+                if n["id"] and all(n[k] == node[k] for k in ("name", "aid", "role", "rect", "focus"))
+            ]
+            if fresh["context"] != obs["context"] or len(hits) != 1:
+                raise RuntimeError("Document or editor changed before typing")
+            obs, node = fresh, hits[0]
+        if decision == "confirm":
+            start = time.monotonic()
+            prompt = f"{app}\n{gui.GetWindowText(b['hwnd'])}\n{node['name']} · {op}\n" + (
+                "Stored secret" if secret else str(args)
+            )
+            if point:
+                prompt = (
+                    f"{Path(app).stem}\n{gui.GetWindowText(b['hwnd'])[:60]}\n{node['name'][:55]} {op} "
+                    + ", ".join(str(v) for v in args.values())
+                )
+            if financial:
+                prompt += (
+                    "\nOrder or payment context: "
+                    + context[max(0, financial.start() - 80) : financial.end() + 140]
+                )
+            if not self.approve(prompt) or time.monotonic() - start > 30:
+                raise RuntimeError("Approval denied or expired")
+            guard(b)
+            after = self.observe(b)
+            if (
+                after.get("files")!=obs.get("files") or after["stamp"] != obs["stamp"]
+                or (point and after["image"] != obs["image"])
+                or (not point and not any(n["id"] == node["id"] and n == node for n in after["nodes"]))
+            ):
+                raise RuntimeError("Approval invalidated")
+        if self.surface.cancelled.is_set():
+            raise RuntimeError("Stopped")
+        guard(b)
+        if op == "tile":
+            if self.surface.ask(b)["context"]!=obs["context"]:raise RuntimeError("Window context changed")
+            guard(b)
+            tile(b, args["side"])
+            guard(b)
+            return self.observe(b)
+        if secret:
+            self.private = True
+        if self.paused.is_set():
+            raise RuntimeError("Paused before input. Resume with a fresh task.")
+        if point:
+            self.surface.ask(b, op, point=point)
+        else:
+            self.surface.ask(
+                b,
+                "shortcut" if op == "hold" else op,
+                id=node["id"],
+                text=args.get("text", args.get("chord", "")),
+                hold=args.get("ms", 0),
+            )
+        if secret:
+            guard(b)
+            return None
+        try:
+            post = verify(self.surface, b, obs, node, op)
+            if op in ("invoke", "shortcut") and (
+                args.get("chord", "").casefold() in ("ctrl+shift+s", "ctrl+m", "f12")
+                or any(k in (node.get("name") or "").casefold() for k in ("save as", "export"))
+            ):
+                for _ in range(12):
+                    if res := self._transition(b, app, gui.GetForegroundWindow()):
+                        return res
+                    time.sleep(0.05)
+            return post
+        except RuntimeError:
+            # UIA Invoke can destroy its dialog before the next capture. Accept
+            # only a positively identified owned dialog or its recorded owner.
+            if op not in ("invoke", "shortcut", "click") or self.surface.cancelled.is_set():
+                raise
+            if res := self._transition(b, app, gui.GetForegroundWindow()):
+                return res
+            raise
+
+    def _transition(self, b, app, h):
+        if not h or h == b["hwnd"]:
+            return None
+        next_binding, path = identity(h)
+        if path != app or next_binding["pid"] != b["pid"] or next_binding["started"] != b["started"]:
+            return None
+        if gui.GetWindow(h, 4) == b["hwnd"] and (
+            gui.GetClassName(h) == "#32770"
+            or gui.GetWindowText(h).casefold() in {"export media", "save as", "export"}
+        ):
+            self.scope[h] = (next_binding, path)
+            self.targets[len(self.targets) + 1] = next_binding
+            self.owners[h] = b
+        elif self.owners.get(b["hwnd"]) == next_binding and (
+            not gui.IsWindow(b["hwnd"]) or not gui.IsWindowVisible(b["hwnd"])
+        ):
+            self.scope.pop(b["hwnd"], None)
+            self.targets = {i: t for i, t in self.targets.items() if t != b}
+        else:
+            return None
+        for _ in range(15):
+            if gui.IsWindowVisible(next_binding["hwnd"]):
+                break
+            time.sleep(0.04)
+        for attempt in range(5):
+            try:
+                return self.observe(next_binding)
+            except RuntimeError as err:
+                if attempt == 4 or str(err) not in ("scope", "empty", "size"):
+                    raise
+                time.sleep(0.06)
+
+    def run(self, b, goal, guide=None, recording=None):
+        obs = self.observe(b)
+        history = []
+        budget = min(96, max(20, len(goal.split()) * 2))
+        consecutive = 0
+        for _ in range(budget):
+            while self.paused.is_set():
+                if self.surface.cancelled.wait(0.1):
+                    raise RuntimeError("Stopped")
+            if self.private:
+                raise RuntimeError("Private session")
+            guard(b)
+            if self.surface.cancelled.is_set():
+                raise RuntimeError("Stopped")
+            task = {
+                "request": goal,
+                "progress": history[-12:],
+                "windows": {i: Path(self.scope[t["hwnd"]][1]).name for i, t in self.targets.items()},
+                "current": next(i for i, t in self.targets.items() if t == b),
+            }
+            op, args = self.planner.choose(task, obs)
+            guard(b)
+            if op == "activate":
+                target = self.targets.get(args["window"])
+                if not target or target == b or guide:
+                    raise RuntimeError("Unavailable transition")
+                b = target
+                obs = self.observe(b)
+                continue
+            if op == "stop":
+                raise RuntimeError("Planner stopped")
+            if op == "finish":
+                return "Planner finished. Check the result."
+            node = next((n for n in obs["nodes"] if n["id"] == args.get("id")), None)
+            if guide:
+                if not node:
+                    raise RuntimeError("No guide target")
+                return guide(obs["region"], node["rect"], op)
+            if self.paused.is_set():
+                obs = self.observe(b)
+                continue
+            try:
+                post = self.perform(b, obs, op, args)
+            except RuntimeError as error:
+                if str(error) not in ("stale", "no change") or consecutive >= 1:
+                    raise
+                consecutive += 1
+                history.append([op, "not dispatched", str(error)])
+                guard(b)
+                obs = self.observe(b)
+                continue
+            consecutive = 0
+            history.append([op, "observed change", node["name"][:50] if node else ""])
+            b = post["binding"]
+            if recording is not None and op not in SPATIAL:
+                recording.append(
+                    record(
+                        self.scope[b["hwnd"]][1],
+                        op,
+                        args,
+                        node,
+                        obs["nodes"],
+                        f"input {len(recording) + 1}" if op == "set_text" else "",
+                    )
+                )
+                recording[-1]["class"] = gui.GetClassName(b["hwnd"])
+            obs = post
+        raise RuntimeError("Step limit reached")
+
+    def replay(self, steps, inputs):
+        for i, step in enumerate(steps):
+            matches = [
+                b
+                for b, app in self.scope.values()
+                if app == step["app"]
+                and (not step.get("class") or gui.GetClassName(b["hwnd"]) == step["class"])
+            ]
+            if len(matches) != 1:
+                raise RuntimeError("Select one window for each recorded application")
+            b = matches[0]
+            obs = self.observe(b)
+            # Wait for two stable observations before selecting a control. Never re-dispatch.
+            for _ in range(3):
+                guard(b)
+                fresh = self.observe(b)
+                guard(b)
+                if fresh["stamp"] == obs["stamp"]:
+                    obs = fresh
+                    break
+                obs = fresh
+            else:
+                raise RuntimeError("Window has not settled")
+            secret = step["secret"]
+            if secret and (step["op"] != "set_text" or i != len(steps) - 1):
+                raise RuntimeError("Secret must be the final input")
+            node = resolve(step, obs, self.planner if not secret else None)
+            args = step["args"].copy()
+            if node:
+                args["id"] = node["id"]
+            if step["op"] == "set_text":
+                key = step["parameter"]
+                args["text"] = vault("workflow/" + key) if secret else inputs[key]
+            self.perform(b, obs, step["op"], args, secret)
+        return "Workflow verified"
