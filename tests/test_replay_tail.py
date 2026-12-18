@@ -71,3 +71,19 @@ def test_read_run_remains_strict_for_benchmark_callers(tmp_path):
 
     with pytest.raises(ValueError, match="line 2"):
         read_run(path)
+
+
+def test_summary_keeps_complete_measurements_before_an_interrupted_tail(tmp_path, capsys):
+    path = tmp_path / "interrupted.jsonl"
+    recorded = [
+        {"type": "timing", "turn": 1, "index": i, "command": "private", **marks}
+        for i, marks in enumerate([{"frame_t": 0, "dispatched_t": 0}, {}, {"frame_t": 0, "dispatched_t": 0.012}])
+    ]
+    path.write_text(log_lines(*recorded) + '{"type":', encoding="utf-8")
+
+    assert main(["replay", "--summary", str(path)]) == 1
+    output = capsys.readouterr()
+    assert output.out.splitlines()[0] == "Actions: 3"
+    assert output.out.splitlines()[2].split() == ["total", "2", "6.0"]
+    assert "private" not in output.out
+    assert "line 4" in output.err and "showing complete records only" in output.err

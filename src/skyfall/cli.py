@@ -1380,15 +1380,14 @@ def cmd_run(args) -> int:
 _REPLAY_ESCAPES = {code: f"\\x{code:02x}" for code in (*range(32), *range(127, 160)) if code not in (9, 10)}
 
 
-def _timing_summary(timings) -> str:
+def _timing_summary(action_count: int, samples: dict[str, list[float]]) -> str:
     """Aggregate measured intervals only. No user- or model-supplied strings."""
     from statistics import median
     from .clock import CLOCKS
 
-    rows = [item.clocks() for item in timings]
-    lines = [f"Actions: {len(rows)}", "Interval          Samples    Median (ms)"]
+    lines = [f"Actions: {action_count}", "Interval          Samples    Median (ms)"]
     for key in (*CLOCKS, "line", "total"):
-        values = [row[key] for row in rows if row[key] is not None]
+        values = samples.get(key)
         if values:
             lines.append(f"{key:<16} {len(values):>8} {median(values):>14.1f}")
     return "\n".join(lines)
@@ -1413,6 +1412,8 @@ def cmd_replay(args) -> int:
     shown = "log" if args.summary else path
     events = []
     timings = []
+    action_count = 0
+    samples: dict[str, list[float]] = {}
     incomplete = False
     seen = False
     try:
@@ -1432,7 +1433,15 @@ def cmd_replay(args) -> int:
             seen = True
             if event["type"] == "timing":
                 fields = {k: event[k] for k in ActionTiming.__dataclass_fields__ if k in event}
-                timings.append(ActionTiming(**fields))
+                timing = ActionTiming(**fields)
+                if args.summary:
+                    # Exact medians need measured intervals, not entire command records.
+                    action_count += 1
+                    for key, value in timing.clocks().items():
+                        if value is not None:
+                            samples.setdefault(key, []).append(value)
+                else:
+                    timings.append(timing)
             elif not args.summary and event["type"] in ("session", "turn", "turn_done", "run_done"):
                 events.append(event)
     except RunRecordError as exc:
@@ -1448,7 +1457,7 @@ def cmd_replay(args) -> int:
         emit(f"cannot replay {shown}: {exc.strerror}", file=sys.stderr)
         return 1
     if args.summary:
-        emit(_timing_summary(timings))
+        emit(_timing_summary(action_count, samples))
         return int(incomplete)
     emit(f"replay {path}")
     for ev in events:
