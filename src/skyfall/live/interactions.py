@@ -223,7 +223,7 @@ class GeminiInteractionsBackend:
             try:
                 await old.__aexit__(None, None, None)
             except Exception:
-                pass
+                pass  # best-effort close of drained websocket leg before reconnecting
         try:
             await self._open()
             await self._send({"event_type": "interaction.connect", "id": self.interaction_id})
@@ -274,7 +274,7 @@ class GeminiInteractionsBackend:
                 try:
                     await self._send({"event_type": "input.audio.append", "data": silence})
                 except Exception:
-                    pass
+                    pass  # transient keepalive failure handled by reconnect or close
 
     async def send_audio(self, pcm: bytes, rate: int) -> None:
         if not pcm:
@@ -430,13 +430,13 @@ class GeminiInteractionsBackend:
                 async with asyncio.timeout(2):
                     await self._ws.send(json.dumps({"event_type": "interaction.complete"}))
             except Exception:
-                pass
+                pass  # best-effort completion notice during teardown
         cm, self._cm, self._ws = self._cm, None, None
         if cm is not None:
             try:
                 await cm.__aexit__(None, None, None)
             except Exception:
-                pass
+                pass  # best-effort websocket context close during teardown
 
 
 def create(model: str, config, **kw) -> GeminiInteractionsBackend:

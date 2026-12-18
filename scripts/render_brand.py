@@ -91,8 +91,9 @@ def export():
 
 
 def main() -> None:
-    _app = QGuiApplication([])
+    app = QGuiApplication([])
     export()
+    app.processEvents()
 
 
 if __name__ == "__main__":

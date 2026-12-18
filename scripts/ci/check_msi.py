@@ -88,8 +88,10 @@ def _read_msiinfo(msi: Path) -> dict[str, Table]:
 
 def _read_msidll(msi: Path, dll=None) -> dict[str, Table]:
     """Read TABLES through msi.dll; a test passes a stand-in for the DLL."""
-    import ctypes
-    from ctypes import wintypes
+    from importlib import import_module
+
+    ctypes = import_module("ctypes")
+    wintypes = import_module("ctypes.wintypes")
 
     handle = wintypes.ULONG
     no_more = 259  # ERROR_NO_MORE_ITEMS

@@ -53,7 +53,7 @@ const MAX_NODES: usize = 3000;
 const MAX_DEPTH: usize = 40;
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
-    move |e| format!("uia: {what}: {e}")
+    move |e| format!("uia: {}: {}", what, e)
 }
 
 /// A cached boolean property; false when it is not cached, not supported or

@@ -15,6 +15,7 @@ from PySide6.QtGui import QColor, QCursor, QFont, QLinearGradient, QPainter, QPa
 from PySide6.QtWidgets import QApplication, QWidget, QPushButton, QLabel, QHBoxLayout
 
 from ..draw import strip_links
+from .wire import map_widget_rect_to_display
 
 
 @dataclass
@@ -172,36 +173,6 @@ def _screen_for_geometry(screen):
         ),
         None,
     )
-
-
-MIN_AREA_PX = 32
-
-
-def map_widget_rect_to_display(
-    x0: float,
-    y0: float,
-    x1: float,
-    y1: float,
-    widget_w: int,
-    widget_h: int,
-    screen,
-) -> tuple[int, int, int, int] | None:
-    """Map local overlay drag coordinates onto physical/point display coordinates."""
-    if widget_w <= 0 or widget_h <= 0 or screen is None or screen.width_pt <= 0 or screen.height_pt <= 0:
-        return None
-    lx0 = max(0.0, min(float(widget_w), min(x0, x1)))
-    ly0 = max(0.0, min(float(widget_h), min(y0, y1)))
-    lx1 = max(0.0, min(float(widget_w), max(x0, x1)))
-    ly1 = max(0.0, min(float(widget_h), max(y0, y1)))
-    gx = round(screen.x + lx0 * screen.width_pt / widget_w)
-    gy = round(screen.y + ly0 * screen.height_pt / widget_h)
-    gr = round(screen.x + lx1 * screen.width_pt / widget_w)
-    gb = round(screen.y + ly1 * screen.height_pt / widget_h)
-    w = max(0, min(round(screen.x + screen.width_pt) - gx, gr - gx))
-    h = max(0, min(round(screen.y + screen.height_pt) - gy, gb - gy))
-    if w < MIN_AREA_PX or h < MIN_AREA_PX:
-        return None
-    return int(gx), int(gy), int(w), int(h)
 
 
 class AreaPicker(QWidget):
@@ -480,7 +451,7 @@ def exclude_from_capture(widget: QWidget) -> None:
         if hwnd:
             ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
     except Exception:
-        pass
+        pass  # capture exclusion unavailable on this Windows handle or environment
 
 
 ACCESS_PALETTES = {

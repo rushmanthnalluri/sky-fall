@@ -12,7 +12,7 @@ from skyfall.brain.goal_check import requires_save, visible_save_status
 from skyfall.capture.landmarks import annotate_landmarks
 from skyfall.desktop import session as desktop_session
 from skyfall.desktop import wire
-from skyfall.desktop.overlay import AreaPicker, map_widget_rect_to_display
+from skyfall.desktop.wire import map_widget_rect_to_display
 from skyfall.elements import ElementStore
 from skyfall.types import DisplayGeometry, Frame
 from test_brain import DISPLAY, make
@@ -203,6 +203,7 @@ def test_area_mapping_crop_geometry_and_qt_picker(monkeypatch):
     # Qt offscreen smoke if PySide6 is installed in this environment.
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
+    from skyfall.desktop.overlay import AreaPicker
 
     if QApplication.instance() is None:
         monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")

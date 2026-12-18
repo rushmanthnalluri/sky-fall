@@ -164,19 +164,21 @@ class FakeGitHub:
                         self.end_headers()
                         return
                     root = outer.root.resolve()
-                    if (
-                        tag
-                        and name
-                        and "/" not in name
-                        and "\\" not in name
-                        and ".." not in name
-                        and ".." not in tag
-                        and "\\" not in tag
-                    ):
-                        f = (root / tag / name).resolve()
-                        if f.is_relative_to(root) and f.is_file():
-                            self._send(f.read_bytes(), "application/octet-stream")
-                            return
+                    allowed = (
+                        {
+                            (tag_dir.name, asset.name): asset
+                            for tag_dir in root.iterdir()
+                            if tag_dir.is_dir()
+                            for asset in tag_dir.iterdir()
+                            if asset.is_file()
+                        }
+                        if root.is_dir()
+                        else {}
+                    )
+                    f = allowed.get((tag, name))
+                    if f is not None:
+                        self._send(f.read_bytes(), "application/octet-stream")
+                        return
                 self._send(b"not found", "text/plain", 404)
 
             def _send(self, body: bytes, ctype: str, code: int = 200):

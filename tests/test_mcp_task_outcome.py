@@ -145,7 +145,9 @@ def test_activating_a_second_task_queues_the_first_in_one_step():
 
 
 def test_a_zero_random_block_still_starts_ids_at_one(monkeypatch):
-    import skyfall.server as server
+    from importlib import import_module
+
+    server = import_module("skyfall.server")
 
     monkeypatch.setattr(server, "_PROCESS_TASK_BASE", 0)
     monkeypatch.setattr(server, "_HUB_TASK_BLOCKS", iter([0]))

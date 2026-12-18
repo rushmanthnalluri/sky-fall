@@ -279,6 +279,7 @@ async def run_with_stop(session, speech, sources, phase=lambda _: None):
             stop.trigger("Voice stop timed out waiting for microphone audio.")
         except Exception:
             stop.trigger("Voice stop unavailable. Check your microphone.")
+        return None
 
     while not stop.stopped:
         session.input_started = False

@@ -96,7 +96,7 @@ def _writable(folder: Path) -> str:
     try:
         Path(name).unlink()
     except OSError:
-        pass
+        pass  # best-effort cleanup of probe temp file
     return "writable"
 
 

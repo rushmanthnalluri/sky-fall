@@ -68,8 +68,8 @@ def test_a_catalog_file_that_is_not_json_is_named(tmp_path):
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
 def test_a_folder_other_users_can_read_is_reported_as_shared(tmp_path):
     shared = tmp_path / "data"
-    shared.mkdir(mode=0o755)
-    os.chmod(shared, 0o755)
+    shared.mkdir(mode=0o740)
+    os.chmod(shared, 0o740)
     text = joined(datadir.report(shared))
     assert "shared" in text and "other users can read it" in text
 

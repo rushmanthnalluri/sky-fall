@@ -1,0 +1,2 @@
+# Reviewed false positive: synthetic placeholder key (`test-key-1234567890`) in unit test
+567f51402b213e453b0cb0191f7bde20128f5e7d:tests/test_history_cli.py:generic-api-key:54

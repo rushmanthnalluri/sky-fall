@@ -77,7 +77,7 @@ def run_frames(monkeypatch, *, act_t, until, held=()):
         try:
             await agent._frames()
         except Done:
-            pass
+            pass  # sentinel raised by fake sleep to stop frame pacing loop
 
     asyncio.run(go())
     return sent, frames
