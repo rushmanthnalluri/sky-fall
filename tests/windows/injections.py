@@ -1,7 +1,11 @@
 """Real window changes immediately after a real model proposal. No message or order submission."""
-import os,time
-import win32api,win32con
-from skyfall.runtime.surface import gui,identity
+import time
+
+import win32api
+import win32con
+
+from skyfall.runtime.surface import gui, identity
+
 
 def chord(binding,key):
     h=binding["hwnd"]

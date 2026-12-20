@@ -58,8 +58,9 @@ def test_excel_enter_and_formula_gate():
 
 
 def test_verify_structural_shortcut_and_caret_noop(monkeypatch):
-    from PySide6.QtGui import QColor, QImage
     from PySide6.QtCore import QBuffer, QIODevice
+    from PySide6.QtGui import QColor, QImage
+
     import skyfall.desktop.verify as verify_mod
 
     def png(color):
@@ -210,6 +211,7 @@ def test_surface_schema_contract():
     import struct
     import threading
     from pathlib import Path
+
     from skyfall.runtime.surface import Surface
 
     root = Path(__file__).resolve().parents[1]

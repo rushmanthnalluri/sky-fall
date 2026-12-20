@@ -1,12 +1,19 @@
 """SAPI test audio to real offline recognition, command routing, approval and Qt canvas input."""
-import json,sys,time,subprocess,traceback
+import json
+import subprocess
+import sys
+import time
+import traceback
 from pathlib import Path
+
 from PySide6.QtWidgets import QApplication
 from speech import synth
 from support import foreground
+
+from skyfall.audio.local import Decoder, recognizer
 from skyfall.desktop.window import Bar
-from skyfall.runtime.surface import windows,gui
-from skyfall.audio.local import Decoder,recognizer
+from skyfall.runtime.surface import gui, windows
+
 
 def run():
     app=QApplication([])

@@ -16,7 +16,8 @@ def vault(name, value=None):
         backend = WinVaultKeyring()
         backend.persist = win32cred.CRED_PERSIST_LOCAL_MACHINE
         if value is not None:
-            return backend.set_password(key, "Skyfall", value)
+            backend.set_password(key, "Skyfall", value)
+            return None
         password = backend.get_password(key, "Skyfall")
         if password is None:
             raise pywintypes.error(1168, "CredRead", "No saved key")
@@ -33,7 +34,7 @@ def vault(name, value=None):
             },
             0,
         )
-        return
+        return None
     return win32cred.CredRead(key, 1)["CredentialBlob"].decode("utf-16le")
 
 

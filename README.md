@@ -10,11 +10,18 @@ Skyfall is an experimental Windows 11 x64 desktop assistant. It can listen local
 
 **Using the portable Windows build?** Open `Skyfall.exe` inside its folder. Keep the adjacent `_internal` directory with it. No MSI or separate Python installation is needed. This unsigned local build leaves an older Start menu shortcut unchanged. Check for **Connect AI** in the orange bar.
 
-**Try it without an account.** Select **List my open apps** on the welcome panel or type `list windows` and press Enter. Open **… → Help and examples** to explore commands. The microphone opens automatically if Windows allows it. Click the microphone to mute recognition. Wait until you see **Listening locally** before speaking.
+**Try it without an account.** Select **List my open apps** on the welcome panel or type `list windows` and press Enter. Without connecting AI, you can type `list windows`, `help`, `list workflows`, `practice`, `open practice`, `clear screen`, `show conversation`, `hide conversation`, or `open <app>` directly in the main bar. Open **… → Help and examples** to explore commands. The microphone opens automatically if Windows allows it. Click the microphone to mute recognition. Wait until you see **Listening locally** before speaking.
 
 **Use AI.** Choose **Connect AI**, pick the service that issued your key, then select **Add API key**. Keep the suggested model unless your account needs a different one. Review what will be shared, allow access for this session and choose **Use this model**. No task is sent until you ask. For local servers or a custom endpoint, see [model setup](docs/MODEL_PROVIDERS.md).
 
 For Google or NVIDIA, **List models** and **Test** are optional. Testing sends generated samples and can use your quota. On Gemini and NVIDIA, **Review each task request and input** starts enabled. Drag over private image areas before sending. Always inspect the separate text payload, including your task and previous steps. Choose **Stop** if uncertain.
+
+**Verified live AI providers and current limits:**
+
+- **Google Gemini** (`gemini-3.1-flash-lite` default): verified live with vision, full tool calling, and the 2-step Practice workflow (`click` → `type_text "Hello, Founder Labs"`).
+- **NVIDIA** (`nvidia/nemotron-3.5-super-vl-120b-a12b` default, `nvidia/nemotron-3.5-lightning-30b-a3b` text-only): verified live for single-call tool workflows with `parallel_tool_calls: False` in controls-only mode. NVIDIA's image safety screening currently returns HTTP 503 for images on multimodal models, so enable **Exclude screenshots and mouse actions** for NVIDIA desktop tasks. `nvidia/nemotron-3-ultra-550b-a55b` may report degraded server status, and `moonshotai/kimi-k3.1-pro` is labeled `May time out`.
+
+**Credential safety.** Cross-provider key mismatch detection rejects obvious misplaced keys (for example, pasting an `nvapi-` key into Gemini) before saving and flags mismatched saved keys. A one-click **Remove** button next to **Key saved · Replace…** deletes a saved credential from Windows Credential Manager so Skyfall can fall back to the matching environment variable or a new key.
 
 1. Wait for the greeting to finish. Say **Skyfall help** or **Skyfall list windows**. If the wake phrase is missed, press **Hold to talk**, say **help**, then release. The orange level meter beside the microphone responds to sound. If it stays flat, check the Windows default microphone and microphone privacy settings. Help runs locally without an API key.
 2. Say **Skyfall switch to Chrome**, **Skyfall open Excel**, **Skyfall tile Chrome left and Excel right**, **Skyfall list workflows** or **Skyfall replay invoice with sample**. Only uniquely matched windows, installed apps and workflows are selected.
@@ -24,6 +31,7 @@ For Google or NVIDIA, **List models** and **Test** are optional. Testing sends g
 
 ## Windows controls
 
+- Skyfall uses a Skydive-style obsidian and luminous orange interface: a full-width rounded `44px` composer capsule (which stays rounded on **Draw on screen**), a luminous scalloped orange orb with clean floating task capsule spacing and a circular **Stop** button, a clean bottom strip for **Hold to talk**, the orange mic level meter, and the target badge, a refined Conversation sidebar that filters transient setup noise, and a crisp `8.5pt` orange assistant cursor with zero `QFont::setPointSize` warnings.
 - Select the sidebar icon beside **Connect AI**, right-click the compact orb, select **Conversation** in the tray, or say **Skyfall show conversation**. Read submitted tasks, updates, replies and progress. **Stop task** cancels the active task. **Clear** removes the local history. Closing the sidebar hides it until reopened or a new model reply arrives.
 - **… → Microphone and preferences** offers optional global shortcuts for opening or minimizing the bar. They last until exit. With the current native helper, typing or moving the mouse during Run can pause work. Resume explicitly after checking the target.
 
@@ -37,6 +45,20 @@ For Google or NVIDIA, **List models** and **Test** are optional. Testing sends g
 - With the rebuilt helper, moving the mouse during Run can pause planning. Say “Skyfall resume” or expand the orb to continue. Input already sent may complete.
 
 See the [Windows comparison and test coverage](docs/SKYDIVE_COMPARISON.md) and [licensing review](docs/LICENSING_REVIEW.md) for the reference observations, implementation choices and remaining gaps.
+
+## Portable build and developer checks
+
+From the repository root in PowerShell (with dependencies from [scripts/build-requirements.txt](scripts/build-requirements.txt) and `httpx2` installed as the required `google-genai` transport; see [contributing](CONTRIBUTING.md) for full setup):
+
+```powershell
+.\Skyfall.cmd
+pytest
+ruff check .
+cargo test --manifest-path clients/Cargo.toml --locked --release
+.\scripts\build_portable.ps1
+```
+
+[scripts/build_portable.ps1](scripts/build_portable.ps1) writes an unsigned portable build under `dist\portable-<timestamp>\Skyfall\Skyfall.exe` and leaves any older Start menu installation separate.
 
 ## Evidence
 

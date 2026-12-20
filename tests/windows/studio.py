@@ -1,8 +1,10 @@
 """Disposable Qt Win32 timeline, shortcut transport and export-dialog target."""
 import sys
+
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication,QWidget,QDialog,QPushButton,QVBoxLayout
-from PySide6.QtGui import QPainter,QColor
+from PySide6.QtGui import QColor, QPainter
+from PySide6.QtWidgets import QApplication, QDialog, QPushButton, QVBoxLayout, QWidget
+
 
 class Timeline(QWidget):
     def __init__(self):

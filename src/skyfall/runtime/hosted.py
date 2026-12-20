@@ -63,6 +63,7 @@ def public_connection(host, port):
         ):
             raise RuntimeError("Hosted endpoints require public addresses only")
     context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     for family, kind, proto, _, address in answers:
         stream = socket.socket(family, kind, proto)
         stream.settimeout(40)

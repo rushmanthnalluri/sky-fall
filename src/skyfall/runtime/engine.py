@@ -346,6 +346,7 @@ class Engine:
                 if attempt == 4 or str(err) not in ("scope", "empty", "size"):
                     raise
                 time.sleep(0.06)
+        return None
 
     @contextmanager
     def commit(self):

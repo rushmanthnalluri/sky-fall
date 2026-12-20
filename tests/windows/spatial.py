@@ -1,9 +1,15 @@
-import subprocess,sys,time,json,traceback
+import json
+import subprocess
+import sys
+import time
+import traceback
 from pathlib import Path
+
 from support import foreground
+
 from skyfall.runtime.engine import Engine
-from skyfall.runtime.surface import Surface,windows,gui,identity
-from skyfall.audio.commands import confirmation
+from skyfall.runtime.surface import Surface, gui, windows
+
 
 def run():
     p=subprocess.Popen([sys.executable,str(Path(__file__).with_name("studio.py"))],stdout=-1,text=True)
@@ -24,7 +30,7 @@ def run():
             else:raise AssertionError("Unapproved drag")
             evidence.append("denied drag")
             engine.approve=lambda text:True # local simulated approval, this target only
-            post=engine.perform(b,o,"drag",args)
+            engine.perform(b,o,"drag",args)
             assert p.stdout.readline().strip()=="drag 341"
             evidence.append("track moved")
             for key in ("J","K","L"):
@@ -47,11 +53,11 @@ def run():
             evidence.append("modal save")
     except Exception as exc: # noqa: BLE001
         traceback.print_exc()
-        return dict(status="failed",checks=evidence,error=str(exc))
+        return {"status": "failed", "checks": evidence, "error": str(exc)}
     finally:
         p.terminate()
         p.wait()
-    return dict(status="pass",checks=evidence)
+    return {"status": "pass", "checks": evidence}
 if __name__=="__main__":
     print(json.dumps(run()))
 

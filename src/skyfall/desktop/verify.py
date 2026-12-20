@@ -50,11 +50,11 @@ def verify(surface, binding, pre, node, op):
                 and t <= n["rect"][1] + n["rect"][3] // 2 <= t + h
             ]
 
-        if op in ("click", "drag", "scroll", "hover", "hold") or (
-            op == "shortcut" and node["role"] != 50004
-        ):
-            if crop(pre, node) != crop(post, node) or pre["stamp"] != post["stamp"]:
-                return post
+        if (
+            op in ("click", "drag", "scroll", "hover", "hold")
+            or (op == "shortcut" and node["role"] != 50004)
+        ) and (crop(pre, node) != crop(post, node) or pre["stamp"] != post["stamp"]):
+            return post
         if op == "set_text":
             unique_target = same or (
                 len(

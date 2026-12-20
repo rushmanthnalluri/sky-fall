@@ -20,7 +20,7 @@ def foreground(h):
     try:
         u.BringWindowToTop(h)
         u.SetForegroundWindow(h)
-    except Exception:
+    except (OSError, ctypes.ArgumentError):
         return False
     finally:
         if attached_t:

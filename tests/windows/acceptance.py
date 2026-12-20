@@ -6,7 +6,6 @@ failure injections, and explicitly blocked cases. Never fabricates missing apps.
 
 import argparse
 import ctypes
-import functools
 import hashlib
 import http.server
 import json
@@ -23,17 +22,18 @@ import time
 import traceback
 from pathlib import Path
 
+import pywintypes
 import win32api
 import win32com.client
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from injections import changed, chord  # noqa: E402
-from support import foreground  # noqa: E402
+from injections import changed
+from support import foreground
 
-from skyfall.desktop.catalog import discover  # noqa: E402
-from skyfall.runtime.engine import Engine  # noqa: E402
-from skyfall.runtime.planner import Planner  # noqa: E402
-from skyfall.runtime.surface import Surface, gui, windows  # noqa: E402
+from skyfall.desktop.catalog import discover
+from skyfall.runtime.engine import Engine
+from skyfall.runtime.planner import Planner
+from skyfall.runtime.surface import Surface, gui, windows
 
 MODEL_ID = "gemini-3.1-flash-lite"
 
@@ -43,7 +43,7 @@ def _repo_root():
 
 
 def _git_commit():
-    res = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=_repo_root())
+    res = subprocess.run(["git", "rev-parse", "--short", "HEAD"], check=False, capture_output=True, text=True, cwd=_repo_root())
     return res.stdout.strip() if res.returncode == 0 else "unknown"
 
 
@@ -57,7 +57,7 @@ def _exe_version(path):
         info = win32api.GetFileVersionInfo(str(path), "\\")
         ms, ls = info["FileVersionMS"], info["FileVersionLS"]
         return f"{win32api.HIWORD(ms)}.{win32api.LOWORD(ms)}.{win32api.HIWORD(ls)}.{win32api.LOWORD(ls)}"
-    except Exception:
+    except (pywintypes.error, OSError, KeyError):
         return None
 
 
@@ -149,7 +149,7 @@ class _FormHandler(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n).decode("utf-8", errors="replace")
         self.server.submissions.append(body)
-        resp = f"Receipt {len(self.server.submissions)}".encode("utf-8")
+        resp = f"Receipt {len(self.server.submissions)}".encode()
         self.send_response(200)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -361,7 +361,7 @@ def _run_explorer(root, tag, planner, allow_ref, approve):
             # Cut sample.txt -> open RenamedBox -> Paste
             obs = _settle(eng, b, ready=lambda nodes: any("sample" in n["name"] and n["role"] == 50007 for n in nodes))
             sel_args = _propose(planner, obs, "Select sample item using select", "select", names={"sample", "sample.txt"})
-            obs = eng.perform(b, obs, "select", sel_args)
+            eng.perform(b, obs, "select", sel_args)
             obs = _settle(eng, b)
             cut_args = _propose(planner, obs, "Invoke Cut button", "invoke", names={"Cut"})
             eng.perform(b, obs, "invoke", cut_args)
@@ -526,7 +526,7 @@ def _run_vscode(root, tag, planner, allow_ref, approve):
             if ed_node and not ed_node["focus"]:
                 allow_ref[0] = True
                 ex, ey, ew, eh = ed_node["rect"]
-                vo = eng.perform(vb, vo, "click", {"x": ex + ew // 2, "y": ey + eh // 2, "button": "left", "count": 1})
+                eng.perform(vb, vo, "click", {"x": ex + ew // 2, "y": ey + eh // 2, "button": "left", "count": 1})
                 vo = _settle(eng, vb, wait=0.2, matches=2)
             focused = next(n for n in vo["nodes"] if n["focus"] and n["role"] != 50032) if any(n["focus"] and n["role"] != 50032 for n in vo["nodes"]) else next(n for n in vo["nodes"] if n["focus"])
             eng.perform(vb, vo, "shortcut", {"id": focused["id"], "chord": "Ctrl+H"})
@@ -585,9 +585,9 @@ def _run_vscode(root, tag, planner, allow_ref, approve):
     finally:
         for b_close, proc_close in ((cb, c_proc), (vb, v_proc)):
             if proc_close:
-                subprocess.run(["taskkill", "/F", "/PID", str(proc_close.pid)], capture_output=True)
+                subprocess.run(["taskkill", "/F", "/PID", str(proc_close.pid)], check=False, capture_output=True)
             if b_close and gui.IsWindow(b_close["hwnd"]):
-                subprocess.run(["taskkill", "/F", "/PID", str(b_close["pid"])], capture_output=True)
+                subprocess.run(["taskkill", "/F", "/PID", str(b_close["pid"])], check=False, capture_output=True)
 
 
 def _run_excel(root, tag, planner, allow_ref, approve):
@@ -638,12 +638,12 @@ def _run_excel(root, tag, planner, allow_ref, approve):
                 assert nb_args == {"id": nb_node["id"], "text": cell}
                 obs = eng.perform(b, obs, "set_text", nb_args)
                 nb_f = next(n for n in obs["nodes"] if n["name"] == "Name Box" and n["role"] == 50004)
-                obs = eng.perform(b, obs, "shortcut", {"id": nb_f["id"], "chord": "Enter"})
+                eng.perform(b, obs, "shortcut", {"id": nb_f["id"], "chord": "Enter"})
                 obs = _settle(eng, b, wait=0.1)
 
                 fb = next(n for n in obs["nodes"] if n["aid"] == "FormulaBar" and n["role"] == 50004)
-                fx, fy, fw, fh = fb["rect"]
-                obs = eng.perform(b, obs, "click", {"x": fx + 40, "y": fy + fh // 2, "button": "left", "count": 1})
+                fx, fy, _fw, fh = fb["rect"]
+                eng.perform(b, obs, "click", {"x": fx + 40, "y": fy + fh // 2, "button": "left", "count": 1})
                 obs = _settle(eng, b, ready=lambda ns: any(n["aid"] == "FormulaBar" and n["focus"] for n in ns), wait=0.1)
                 fb2 = next(n for n in obs["nodes"] if n["aid"] == "FormulaBar" and n["focus"])
                 fb_args = _propose(
@@ -656,7 +656,7 @@ def _run_excel(root, tag, planner, allow_ref, approve):
                 assert fb_args == {"id": fb2["id"], "text": val}
                 obs = eng.perform(b, obs, "set_text", fb_args)
                 fb3 = next(n for n in obs["nodes"] if n["aid"] == "FormulaBar" and n["focus"])
-                obs = eng.perform(b, obs, "shortcut", {"id": fb3["id"], "chord": "Enter"})
+                eng.perform(b, obs, "shortcut", {"id": fb3["id"], "chord": "Enter"})
                 obs = _settle(eng, b, wait=0.15)
             checks.append("cells_a1_a4_and_sum_entered")
 
@@ -686,7 +686,7 @@ def _run_excel(root, tag, planner, allow_ref, approve):
             fn = next(n for n in obs["nodes"] if n["focus"])
             modal = eng.perform(b, obs, "shortcut", {"id": fn["id"], "chord": "F12"})
             assert modal["binding"] != b
-            m1 = _settle(modal_eng := eng, modal["binding"], ready=lambda ns: any(n["role"] == 50004 and "File name" in n["name"] for n in ns), wait=0.2)
+            m1 = _settle(eng, modal["binding"], ready=lambda ns: any(n["role"] == 50004 and "File name" in n["name"] for n in ns), wait=0.2)
             fn_node = next(n for n in m1["nodes"] if n["role"] == 50004 and "File name" in n["name"])
             fn_args = _propose(planner, m1, f"Use set_text on File name box with {saved_copy}", "set_text", names={fn_node["name"]})
             m2 = eng.perform(m1["binding"], m1, "set_text", fn_args)
@@ -702,12 +702,14 @@ def _run_excel(root, tag, planner, allow_ref, approve):
     finally:
         try:
             book.Close(False)
-        except Exception:
-            pass
+        except (pywintypes.com_error, pywintypes.error, AttributeError, OSError) as exc:
+            sys.stderr.write(f"Excel book close warning: {exc}\n")
         try:
             excel.Quit()
-        except Exception:
-            subprocess.run(["taskkill", "/F", "/PID", str(b["pid"])], capture_output=True) if b else None
+        except (pywintypes.com_error, pywintypes.error, AttributeError, OSError) as exc:
+            sys.stderr.write(f"Excel quit warning: {exc}\n")
+            if b:
+                subprocess.run(["taskkill", "/F", "/PID", str(b["pid"])], check=False, capture_output=True)
 
     # Independent reopen and verify values + formula + evaluated SUM 10
     reader = win32com.client.DispatchEx("Excel.Application")

@@ -372,10 +372,11 @@ class Practice(QWidget):
             return False
         try:
             binding, _ = self.snapshot()
-            if self.binding == binding and not self.bar.busy():
-                return True
+            matched = self.binding == binding and not self.bar.busy()
         except RuntimeError:
-            pass
+            matched = False
+        if matched:
+            return True
         self.finish("Window changed or another task started · No further input")
         return False
 

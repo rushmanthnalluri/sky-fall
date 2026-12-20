@@ -608,7 +608,7 @@ class Annotations(QObject):
                 if owner == binding:
                     self.discard(item)
             self.sync()
-            return
+            return None
         if op in ("place_label", "draw_stroke") and len(self.generated) >= 32:
             raise RuntimeError("Clear some annotations first")
         origin_x, origin_y = region[:2]
@@ -634,7 +634,7 @@ class Annotations(QObject):
             raise RuntimeError("Keep each annotation on one visible screen")
         if op == "clear_annotations":
             self.clear_screen(screen)
-            return
+            return None
         if op in ("erase_path", "select_outline", "transform_selection", "list_annotations"):
             left = area.left() + (origin_x - area.left()) / scale
             top = area.top() + (origin_y - area.top()) / scale
@@ -693,6 +693,7 @@ class Annotations(QObject):
             raise RuntimeError("Unknown annotation")
         self.generated[item] = binding.copy()
         self.add(item)
+        return None
 
     def sync(self):
         active = bool(self.items or self.guide.isVisible())

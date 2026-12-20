@@ -52,7 +52,9 @@ def windows():
                 if binding["pid"] != os.getpid() and not excluded(app):
                     result[h] = (binding, app)
             except (OSError, RuntimeError):
-                pass
+                # Skip windows that close or deny access during enumeration.
+                return True
+        return True
 
     gui.EnumWindows(visit, None)
     return result
@@ -156,6 +158,7 @@ class Surface:
                 ):
                     raise
                 self.cancelled.wait(0.06 * (attempt + 1))
+        raise RuntimeError("Observation failed")
 
     def _request(self, binding, op="observe", **fields):
         if self.cancelled.is_set():
