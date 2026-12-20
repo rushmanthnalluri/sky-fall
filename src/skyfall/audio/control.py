@@ -138,10 +138,19 @@ class Control(QObject):
             choices.extend([(Path(app).stem, h), (gui.GetWindowText(h), h)])
         return items[match(name.removesuffix(" dialog"), choices)]
 
-    def execute(self, text, confidence, started):
+    def execute(self, text, confidence, started, *, typed=False):
         bar = self.bar
         ptt = getattr(self.speech, "mode", "wake") == "ptt"
-        cmd = command(text, self.continuous or ptt)
+        cmd = command(text, typed or self.continuous or ptt)
+        if typed and (not cmd or cmd.startswith(("cloud ", "model task ", "guide "))):
+            raise RuntimeError("Enter a local command, or select Run or Guide for cloud tasks")
+        if typed and self.pending:
+            raise RuntimeError("Use the approval card")
+        # A resume request is not an answer to an outstanding approval.
+        if cmd == "resume" and getattr(bar, "task_mode", None) == "run" and bar.busy():
+            if bar.resume_original():
+                self.speech.say("Resumed")
+            return
         if self.pending:
             self.answer(confirmation(text, confidence, started, *self.pending[2:]))
             if cmd not in ("stop", "cancel", "pause", "wait"):
@@ -161,7 +170,26 @@ class Control(QObject):
                     bar.engine.paused.clear()
             bar.finish("Paused" if self.paused else "Resumed")
             return
-        if not cmd or self.paused or confidence < 0.65:
+        if not cmd or confidence < 0.65:
+            return
+        if cmd.startswith("update ") and bar.worker and bar.worker.is_alive():
+            bar.update_goal(cmd[7:].strip())
+            return
+        if cmd in ("clear annotation", "clear annotations", "clear guide", "clear screen",
+                   "clear all annotations", "clear assistant marks"):
+            if cmd == "clear guide":
+                bar.guide.hide()
+            else:
+                bar.annotations.clear_screen(bar.screen(), assistant_only=cmd == "clear assistant marks")
+            bar.finish("Annotation cleared")
+            return
+        if self.paused:
+            return
+        if cmd == "draw" or cmd.startswith("pin note "):
+            bar.place_annotation(cmd.removeprefix("pin note ") if cmd != "draw" else "")
+            return
+        if hasattr(bar, "annotations") and bar.annotations.placement.isVisible():
+            bar.finish("Finish placing the annotation or say stop")
             return
         if bar.worker and bar.worker.is_alive():
             if cmd == "undo":
@@ -244,7 +272,10 @@ class Control(QObject):
                     scope.append(chosen)
             _select_windows(bar, scope)
             self.speech.say("Heard replay " + path.stem)
-            bar.start("replay", steps, inputs)
+            if typed:
+                bar.start("replay", steps, inputs, offline=True)
+            else:
+                bar.start("replay", steps, inputs)
             return
         if cmd.startswith("open "):
             entries = discover()
@@ -273,15 +304,21 @@ class Control(QObject):
                 b, app = self.resolve(name)
                 jobs.append((b, "tile", {"side": side}))
         else:
-            h = gui.GetForegroundWindow()
-            target = windows().get(h)
+            if typed:
+                scope = bar.selected()
+                if len(scope) != 1:
+                    raise RuntimeError("Select one target window")
+                target = scope[0]
+            else:
+                target = windows().get(gui.GetForegroundWindow())
             if not target:
                 raise RuntimeError("Switch to the target application first")
             b, app = target
-            if cmd.startswith(("cloud task ", "cloud guide ", "guide ")):
-                mode = "run" if cmd.startswith("cloud task ") else "guide"
+            if cmd.startswith(("model task ", "cloud task ", "cloud guide ", "guide ")):
+                mode = "run" if cmd.startswith(("cloud task ","model task ")) else "guide"
                 goal = (
                     cmd.removeprefix("cloud task ")
+                    .removeprefix("model task ")
                     .removeprefix("cloud guide ")
                     .removeprefix("guide ")
                     .strip()
@@ -290,14 +327,16 @@ class Control(QObject):
                     raise RuntimeError("Describe the goal")
                 if not bar.model.text().strip():
                     raise RuntimeError("Set a model ID first")
+                if not bar.cloud.isChecked():
+                    raise RuntimeError("Allow the selected model to receive task data in Skyfall first")
                 _select_windows(bar, [(b, app)])
                 bar.goal.setText(goal)
-                bar.cloud.setChecked(True)
                 self.speech.say("Heard " + mode + " " + goal)
                 bar.start(mode)
                 return
             if cmd.startswith("type "):
-                jobs.append((b, "set_text", {"text": cmd[5:]}))
+                value = re.split(r"\btype\s+", text.strip(), maxsplit=1, flags=re.IGNORECASE)[-1] if typed else cmd[5:]
+                jobs.append((b, "set_text", {"text": value}))
             elif cmd.startswith("use secret "):
                 jobs.append((b, "secret", {"ref": cmd[11:]}))
             else:
@@ -325,6 +364,8 @@ class Control(QObject):
         if not cmd.startswith(("type ", "use secret ")):
             self.speech.say("Heard " + cmd)
         bar.surface = Surface()
+        bar.engine = None
+        bar.task_mode = "local"
 
         def run():
             try:

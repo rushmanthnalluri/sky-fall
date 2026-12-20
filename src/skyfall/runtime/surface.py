@@ -7,10 +7,11 @@ import struct
 import subprocess
 import sys
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 
-import win32gui as gui
 import win32event
+import win32gui as gui
 import win32process
 
 kernel = c.WinDLL("kernel32", use_last_error=True)
@@ -70,14 +71,22 @@ def executable():
 
 
 class Surface:
-    def __init__(self):
+    input_guard = staticmethod(nullcontext)
+
+    def __init__(self, *, watch_mouse=False):
         self.nonce = secrets.token_hex(16)
         self.seq = 0
         self.cancelled = threading.Event()
         name="Local\\SkyfallStop-"+self.nonce
         self.event=win32event.CreateEvent(None,True,False,name)
+        args = [str(executable()), name]
+        self.movement = None
+        if watch_mouse:
+            movement_name = "Local\\SkyfallMouse-" + self.nonce
+            self.movement = win32event.CreateEvent(None, False, False, movement_name)
+            args.append(movement_name)
         self.child = subprocess.Popen(
-            [str(executable()),name],
+            args,
             stdin=-1,
             stdout=-1,
             stderr=subprocess.DEVNULL,
@@ -109,6 +118,9 @@ class Surface:
             if c.windll.user32.GetAsyncKeyState(27) & 0x8000 or self.child.poll() is not None:
                 self.close()
                 break
+
+    def mouse_moved(self):
+        return self.movement is not None and win32event.WaitForSingleObject(self.movement, 0) == 0
 
     def close(self):
         self.cancelled.set()
@@ -148,17 +160,23 @@ class Surface:
     def _request(self, binding, op="observe", **fields):
         if self.cancelled.is_set():
             raise RuntimeError("Cancelled")
-        self.seq += 1
+        next_seq = self.seq + 1
         raw = json.dumps(
-            dict(v=2, seq=self.seq, session=self.nonce, op=op, **binding, **fields), ensure_ascii=False
+            dict(v=2, seq=next_seq, session=self.nonce, op=op, **binding, **fields), ensure_ascii=False
         ).encode()
         if len(raw) > 65536:
             raise ValueError("Request too large")
         timer = threading.Timer(15, self.close)
         timer.start()
         try:
-            self.child.stdin.write(struct.pack("<I", len(raw)) + raw)
-            self.child.stdin.flush()
+            # Commit the frame under the same lock as user updates. Never hold
+            # it while waiting for the helper to execute or return an image.
+            with self.input_guard() if op != "observe" else nullcontext():
+                if self.cancelled.is_set():
+                    raise RuntimeError("Cancelled")
+                self.seq = next_seq
+                self.child.stdin.write(struct.pack("<I", len(raw)) + raw)
+                self.child.stdin.flush()
             info = json.loads(self.read())
             image = self.read()
             if info["seq"] != self.seq or info["session"] != self.nonce:

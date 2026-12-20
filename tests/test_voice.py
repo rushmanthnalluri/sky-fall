@@ -1,9 +1,12 @@
 import time
+
 import pytest
-from skyfall.audio.commands import SCROLL, confirmation, command, shortcut
-from skyfall.runtime.policy import decide
+
+from skyfall.audio.commands import SCROLL, command, confirmation, shortcut
 from skyfall.runtime.engine import locate
 from skyfall.runtime.planner import validate
+from skyfall.runtime.policy import decide
+
 
 @pytest.mark.parametrize("text,conf,delay,ok",[("confirm",1,2,True),("confirm",.6,1,False),("confirm",1,32,False),("confirm",1,-2,False),("cancel",1,1,False),("do not confirm",1,1,False),("confirm please",1,1,False)])
 def test_confirmation(text,conf,delay,ok):
@@ -29,17 +32,18 @@ def test_voice():
     with pytest.raises(RuntimeError):shortcut("Code.exe","press control us")
 
 def test_spatial():
-    with pytest.raises(ValueError):validate("click",dict(x=1,y=2,button="left",count=6))
+    with pytest.raises(ValueError):validate("click",{"x": 1,"y": 2,"button": "left","count": 6})
     o={"region":[0,0,600,400],"image":b"masked","nodes":[{"rect":[12,12,40,40],"name":"Buy","source":"ocr"}]}
-    n,_=locate(o,"click",dict(x=24,y=24,count=1,button="left"))
+    n,_=locate(o,"click",{"x": 24,"y": 24,"count": 1,"button": "left"})
     assert n["name"]=="Buy"
-    assert decide("broker.exe","click",dict(x=24,y=24,count=1,button="left"),n)=="confirm"
-    assert decide("Chrome.exe","scroll",dict(x=300,y=200,dx=0,dy=-4),None)=="confirm"
-    with pytest.raises(RuntimeError):locate(o,"hover",dict(x=610,y=300))
+    assert decide("broker.exe","click",{"x": 24,"y": 24,"count": 1,"button": "left"},n)=="confirm"
+    assert decide("Chrome.exe","scroll",{"x": 300,"y": 200,"dx": 0,"dy": -4},None)=="confirm"
+    with pytest.raises(RuntimeError):locate(o,"hover",{"x": 610,"y": 300})
 
 
 def test_voice_control_commands(tmp_path, monkeypatch):
     from types import SimpleNamespace
+
     import skyfall.audio.control as ctrl_mod
     from skyfall.desktop import store
 
@@ -71,7 +75,7 @@ def test_voice_control_commands(tmp_path, monkeypatch):
             self.targets.items = [_Item()]
             self.goal = SimpleNamespace(v="", setText=lambda s: setattr(self.goal, "v", s))
             self.model = SimpleNamespace(v="gemini-3.1-flash-lite", text=lambda: self.model.v)
-            self.cloud = SimpleNamespace(v=False, setChecked=lambda s: setattr(self.cloud, "v", s))
+            self.cloud = SimpleNamespace(v=False, isChecked=lambda: self.cloud.v)
             self.status = SimpleNamespace(v="", setText=lambda s: setattr(self.status, "v", s))
             self.started = []
             self.finished = []
@@ -115,6 +119,10 @@ def test_voice_control_commands(tmp_path, monkeypatch):
     assert bar.started[-1][0] == "replay" and bar.started[-1][2] == {"item": "hello"}
     assert bar.targets.items[0].selected is True
 
+    with pytest.raises(RuntimeError, match="Allow the selected model"):
+        ctrl.execute("skyfall guide find sign in", 1.0, time.monotonic())
+    assert not bar.cloud.v
+    bar.cloud.v = True
     ctrl.execute("skyfall guide find sign in", 1.0, time.monotonic())
     assert bar.started[-1][0] == "guide" and bar.goal.v == "find sign in" and bar.cloud.v is True
 
@@ -160,8 +168,9 @@ def test_voice_control_commands(tmp_path, monkeypatch):
 
 
 def test_clickable_approval_and_ptt_routing(monkeypatch):
-    import skyfall.audio.control as ctrl_mod
     from PySide6.QtWidgets import QApplication, QPushButton
+
+    import skyfall.audio.control as ctrl_mod
     from skyfall.desktop.window import Bar
 
     app = QApplication.instance() or QApplication([])

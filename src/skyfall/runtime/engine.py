@@ -1,6 +1,7 @@
 import re
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from skyfall.desktop.catalog import activate, tile
@@ -8,10 +9,93 @@ from skyfall.desktop.store import vault
 from skyfall.desktop.verify import guard, verify
 from skyfall.workflows.steps import record, resolve
 
+from .planner import ANNOTATIONS, validate
 from .policy import decide
 from .surface import excluded, gui, identity
 
 SPATIAL = {"click", "hover", "drag", "scroll"}
+
+
+class Replan(RuntimeError):
+    """The proposed action was superseded before dispatch."""
+
+
+class Steering:
+    """Serialize instruction changes and the commitment to dispatch one action."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pending = []
+        self.paused = False
+        self.revision = 0
+        self.planned = 0
+        self.mouse_moved = None
+        self.approving = False
+
+    def _poll_mouse(self):
+        if not self.paused and not self.approving and self.mouse_moved and self.mouse_moved() is True:
+            self.paused = True
+            self.revision += 1
+
+    @contextmanager
+    def approval(self):
+        with self.lock:
+            self._poll_mouse()
+            if self.paused or self.revision != self.planned:
+                raise Replan("Interrupted before approval")
+            self.approving = True
+        try:
+            yield
+        finally:
+            with self.lock:
+                # Moving to the approval button is expected. Explicit pause and
+                # update revisions remain valid through the approval.
+                if self.mouse_moved:
+                    self.mouse_moved()
+                self.approving = False
+
+    def put(self, text):
+        with self.lock:
+            self.pending.append(text)
+            self.revision += 1
+
+    def set(self):
+        with self.lock:
+            self.paused = True
+            self.revision += 1
+
+    def clear(self):
+        with self.lock:
+            if self.mouse_moved:
+                self.mouse_moved()
+            self.paused = False
+
+    def is_set(self):
+        with self.lock:
+            self._poll_mouse()
+            return self.paused
+
+    def begin(self):
+        with self.lock:
+            self._poll_mouse()
+            if self.paused:
+                return None
+            refresh = self.revision != self.planned
+            self.planned = self.revision
+            updates, self.pending = self.pending, []
+            return refresh, updates
+
+    @contextmanager
+    def dispatch(self):
+        with self.lock:
+            self._poll_mouse()
+            if self.paused or self.revision != self.planned:
+                raise Replan("Instruction changed before input")
+            yield
+
+    def check(self):
+        with self.dispatch():
+            pass
 
 
 def locate(obs, op, args):
@@ -70,7 +154,14 @@ class Engine:
         self.planner = planner
         self.private = False
         self.owners={}
-        self.paused = threading.Event()
+        self.steering = Steering()
+        self.steering.mouse_moved = getattr(surface, "mouse_moved", None)
+        self.surface.input_guard = self.steering.dispatch
+        self.paused = self.steering
+        self.updates = self.steering
+        self.action_delay = 0
+        self.progress = None
+        self.annotate = None
         self.targets = {i: b for i, (b, _) in enumerate(self.scope.values(), 1)}
 
     def observe(self, b):
@@ -143,8 +234,10 @@ class Engine:
                     "\nOrder or payment context: "
                     + context[max(0, financial.start() - 80) : financial.end() + 140]
                 )
-            if not self.approve(prompt) or time.monotonic() - start > 30:
-                raise RuntimeError("Approval denied or expired")
+            with self.steering.approval():
+                if not self.approve(prompt) or time.monotonic() - start > 30:
+                    raise RuntimeError("Approval denied or expired")
+            self.steering.check()
             guard(b)
             after = self.observe(b)
             if (
@@ -159,13 +252,13 @@ class Engine:
         if op == "tile":
             if self.surface.ask(b)["context"]!=obs["context"]:raise RuntimeError("Window context changed")
             guard(b)
-            tile(b, args["side"])
+            with self.commit():
+                tile(b, args["side"])
             guard(b)
             return self.observe(b)
+        self.check_dispatch()
         if secret:
             self.private = True
-        if self.paused.is_set():
-            raise RuntimeError("Paused before input. Resume with a fresh task.")
         if point:
             self.surface.ask(b, op, point=point)
         else:
@@ -231,34 +324,85 @@ class Engine:
                     raise
                 time.sleep(0.06)
 
+    @contextmanager
+    def commit(self):
+        """Check movement, revision and cancellation at the point of no return."""
+        with self.steering.dispatch():
+            if self.surface.cancelled.is_set():
+                raise RuntimeError("Stopped")
+            yield
+
+    def check_dispatch(self):
+        with self.commit():
+            pass
+
     def run(self, b, goal, guide=None, recording=None):
-        obs = self.observe(b)
+        obs = None
         history = []
         budget = min(96, max(20, len(goal.split()) * 2))
         consecutive = 0
-        for _ in range(budget):
-            while self.paused.is_set():
+        step = 0
+        while step < budget:
+            while (plan := self.steering.begin()) is None:
                 if self.surface.cancelled.wait(0.1):
                     raise RuntimeError("Stopped")
             if self.private:
                 raise RuntimeError("Private session")
+            refresh, updates = plan
+            for update in updates:
+                goal += "\nUpdated instruction: " + update
+            if obs is None or refresh:
+                obs = self.observe(b)
+            try:
+                self.check_dispatch()
+            except Replan:
+                continue
             guard(b)
             if self.surface.cancelled.is_set():
                 raise RuntimeError("Stopped")
             task = {
                 "request": goal,
+                "mode": "guide" if guide else "run",
                 "progress": history[-12:],
                 "windows": {i: Path(self.scope[t["hwnd"]][1]).name for i, t in self.targets.items()},
                 "current": next(i for i, t in self.targets.items() if t == b),
             }
+            if self.progress:
+                self.progress(f"Planning · Step {step + 1}")
             op, args = self.planner.choose(task, obs)
+            if op not in ("finish", "stop") and self.action_delay:
+                self.surface.cancelled.wait(self.action_delay)
+            try:
+                self.check_dispatch()
+            except Replan:
+                continue
             guard(b)
+            if op in ANNOTATIONS:
+                validate(op, args)
+                if not self.annotate:
+                    raise RuntimeError("No annotation overlay available")
+                region = obs["region"]
+                if op in ("place_label","draw_stroke","erase_path","select_outline") and (
+                    not obs["image"] or any(
+                        point["x"] >= region[2] or point["y"] >= region[3]
+                        for point in args.get("points", [args])
+                    )
+                ):
+                    raise RuntimeError("Annotation outside inspected window")
+                try:
+                    feedback = self.annotate(self, b, region, op, args)
+                except Replan:
+                    continue
+                history.append([op, "overlay", args, feedback])
+                step += 1
+                continue
             if op == "activate":
                 target = self.targets.get(args["window"])
                 if not target or target == b or guide:
                     raise RuntimeError("Unavailable transition")
                 b = target
                 obs = self.observe(b)
+                step += 1
                 continue
             if op == "stop":
                 raise RuntimeError("Planner stopped")
@@ -266,23 +410,29 @@ class Engine:
                 return "Planner finished. Check the result."
             node = next((n for n in obs["nodes"] if n["id"] == args.get("id")), None)
             if guide:
+                if op in SPATIAL:
+                    _, point = locate(obs, op, args)
+                    return guide(obs["region"], [point[0] - 12, point[1] - 12, 24, 24], op)
                 if not node:
                     raise RuntimeError("No guide target")
                 return guide(obs["region"], node["rect"], op)
-            if self.paused.is_set():
-                obs = self.observe(b)
-                continue
+            if self.progress:
+                self.progress(f"Step {step + 1} · {op.replace('_', ' ').capitalize()}")
             try:
                 post = self.perform(b, obs, op, args)
+            except Replan:
+                continue
             except RuntimeError as error:
                 if str(error) not in ("stale", "no change") or consecutive >= 1:
                     raise
                 consecutive += 1
+                step += 1
                 history.append([op, "not dispatched", str(error)])
                 guard(b)
                 obs = self.observe(b)
                 continue
             consecutive = 0
+            step += 1
             history.append([op, "observed change", node["name"][:50] if node else ""])
             b = post["binding"]
             if recording is not None and op not in SPATIAL:

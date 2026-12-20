@@ -1,0 +1,27 @@
+# Skyfall licensing inventory for Windows
+
+## Scope and findings
+
+The [repository license](../LICENSE) is MIT and names Skyfall and Freefall contributors. Preserve both notices. The new Windows UI, ink tools and interruption logic use Skyfall code, existing Skyfall artwork, observed behavior and public descriptions. No Skydive executable, source, logo or other extracted proprietary material was added. This review did not independently establish the origin of every existing asset, historical commit or file outside the Windows build.
+
+The MIT grant covers the project's own code. Separate terms apply to dependencies, model weights, bundled binaries and optional cloud services. Neither the license file nor the distribution terms were changed. The current [Python project](../pyproject.toml) and two Rust package manifests lack a machine-readable project license declaration. There is no tracked third-party notice bundle.
+
+## Evidence from the build environment
+
+Checked the declared Python dependencies and their installed dependency closure, the Windows-filtered locked Cargo graph, [build script](../scripts/build_windows.ps1), [MSI packager](../scripts/package_msi.py), and the existing unpacked `build/v2/output/Skyfall` tree. This tree predates the changes. No claim is made about the contents of a newly signed installer.
+
+| Component | Evidence and follow-up |
+| --- | --- |
+| PySide6 Essentials and Shiboken 6.10.2 | Installed metadata lists LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only. [PySide distribution](https://pypi.org/project/PySide6-Essentials/6.10.2/) and [Qt guidance](https://www.qt.io/licensing/open-source-lgpl-obligations) describe the options. Separate Qt Core, GUI, Widgets, Network and SVG DLLs are present. The wheel metadata directory only supplied a commercial reference file. No complete Qt open-source notice set was found in the staged tree. Check each module, plugin and its bundled components, matching source availability and library replacement for the chosen distribution route. |
+| Vosk 0.3.45 and speech model | The installed Vosk wheel reports UNKNOWN. The [upstream API license](https://github.com/alphacep/vosk-api/blob/master/COPYING) and [specific small English 0.15 model listing](https://alphacephei.com/vosk/models) indicate Apache 2.0. Verify exact binary provenance and applicable notices for libvosk and its linked components. The model digest check verifies bytes only. The staged Vosk directory also contains libgcc, libstdc++ and libwinpthread DLLs. Audit their specific runtime terms and exceptions separately. |
+| pywin32 312 | The wheel metadata says PSF. Its win32 and COM subdirectories contain separate copyright and binary redistribution conditions. Include applicable component notices from the wheel, including the relevant Hammond and Stein notices. |
+| sounddevice 0.5.6 and PortAudio | sounddevice declares MIT. The [PortAudio license](https://www.portaudio.com/license.html) and staged README identify separate third-party components. The Windows x64 staging tree includes x86, ARM64, macOS and ASIO variants. Verify the actual binaries and SDK terms, or omit unneeded variants after testing audio. |
+| Installed transitive Python packages | cffi 2.1.1 MIT-0, pycparser 3.12 BSD-3-Clause, websockets 15.0.1 BSD-3-Clause, srt 3.5.3 MIT, requests 2.34.2 Apache-2.0, urllib3 2.8.1 MIT, charset-normalizer 3.5.3 MIT, idna 3.20 BSD-3-Clause, certifi 2026.11.20 MPL-2.0 and tqdm 4.70.2 MPL-2.0 AND MIT. Colorama 0.4.6 supplies a BSD-style license file. Reconcile the installed set with the final frozen archive. Check notices and source availability for covered files. |
+| Rust helper | Cargo metadata for the Windows GNU target lists 23 external packages. Twenty declare MIT OR Apache-2.0, zmij declares MIT, memchr declares Unlicense OR MIT, and unicode-ident requires Unicode-3.0 alongside MIT OR Apache-2.0. Retain the matching texts and applicable attributions. The two local packages are skyfall-windows and skyfall-privacy. |
+| Freezer and other binaries | [PyInstaller](https://pyinstaller.org/en/stable/license.html) documents a bootloader exception. The staging tree contains CPython 3.12, Microsoft runtimes, OpenSSL, libffi, Qt plugins and software OpenGL. It also contains some notices for NumPy, cryptography and pyreadline3. Verify the exact components, redistribution rights and required source or notices in a clean build. |
+
+## Release gaps
+
+The build script explicitly copies the root LICENSE. The MSI packager enumerates the staged files. Finding some license files there does not establish that all bundled components have been covered. Before distribution, generate a versioned inventory from the final frozen application, reconcile it with the helper and model, collect component-specific notices and required sources, and verify the installed files. Preserve the distinction between Skyfall source and externally operated cloud services. This is an engineering inventory, not a legal opinion or release clearance.
+
+To reproduce the Rust inventory with the repository toolchain configured, run `cargo metadata --manifest-path clients/Cargo.toml --locked --offline --format-version 1 --filter-platform x86_64-pc-windows-gnu`. For Python, inspect `importlib.metadata.distribution` for each dependency and follow applicable `Requires-Dist` entries. Compare the wheel license files, PyInstaller analysis and final staged DLLs. Build tools and unrelated files in the virtual environment are not automatically runtime dependencies.

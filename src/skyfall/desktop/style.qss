@@ -44,3 +44,11 @@ QPushButton#round { border-radius:16px; min-height:34px; min-width:34px; padding
 QFrame#capsule QPushButton#round { min-height:22px; min-width:22px; border-radius:11px; }
 QPushButton#round:hover { background:#394453; }
 QPushButton#round:focus { border:2px solid #507ecf; }
+QPushButton#orb { background:transparent; padding:0; border:none; }
+QFrame#task { background:rgba(44,44,47,245); border:1px solid #505054; border-radius:14px; }
+QFrame#task QPushButton { background:transparent; border:none; padding:0; min-height:16px; font-size:12px; color:white; }
+QFrame#task QPushButton#halt { background:#fafafa; color:#222; border-radius:9px; font-size:11px; }
+QFrame#task QPushButton#halt:hover { background:#ffc4c4; }
+QMenu { background:white; padding:5px; }
+QMenu::item { padding:5px 12px; }
+QMenu::item:selected { background:#e3edff; }

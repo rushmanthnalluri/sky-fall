@@ -1,8 +1,10 @@
 //! Low-level physical input takeover detector and double-Escape kill switch.
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
+use windows::core::HSTRING;
 use windows::Win32::{
-    Foundation::{LPARAM, LRESULT, WPARAM},
+    Foundation::{HANDLE, LPARAM, LRESULT, WPARAM},
+    System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent},
     UI::{Input::KeyboardAndMouse::VK_ESCAPE, WindowsAndMessaging::*},
 };
 
@@ -12,6 +14,23 @@ static DISPATCHING: AtomicBool = AtomicBool::new(false);
 static TAKEOVER: AtomicBool = AtomicBool::new(false);
 static LAST_ESC_MS: AtomicU64 = AtomicU64::new(0);
 static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static MOVEMENT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+pub fn report_movement_to(name: &str) -> windows::core::Result<()> {
+    // Private child lifetime, like the cancellation event. No pointer coordinates cross the pipe.
+    let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(name))? };
+    let _ = MOVEMENT.set(event.0 as usize);
+    Ok(())
+}
+
+fn report_motion(message: u32, extra: usize) {
+    if message != WM_MOUSEMOVE || extra == SKYFALL_MARKER {
+        return;
+    }
+    if let Some(handle) = MOVEMENT.get() {
+        let _ = unsafe { SetEvent(HANDLE(*handle as _)) };
+    }
+}
 
 fn now_ms() -> u64 {
     START
@@ -44,6 +63,7 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
 unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code >= 0 {
         let info = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };
+        report_motion(wp.0 as u32, info.dwExtraInfo);
         if info.dwExtraInfo != SKYFALL_MARKER
             && DISPATCHING.load(Ordering::SeqCst)
             && matches!(
@@ -100,4 +120,29 @@ impl Drop for DispatchGuard {
 
 pub fn interrupted() -> bool {
     TAKEOVER.load(Ordering::SeqCst) || crate::cancel::stopped()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::{CreateEventW, WaitForSingleObject},
+    };
+
+    #[test]
+    fn only_non_skyfall_motion_requests_pause() {
+        let name = format!("Local\\SkyfallMouseTest-{}", std::process::id());
+        let event = unsafe { CreateEventW(None, false, false, &HSTRING::from(&name)).unwrap() };
+        report_movement_to(&name).unwrap();
+        report_motion(WM_MOUSEMOVE, SKYFALL_MARKER);
+        report_motion(WM_LBUTTONDOWN, 0);
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
+        for extra in [0, 12] {
+            report_motion(WM_MOUSEMOVE, extra);
+            assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
+            assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
+        }
+        unsafe { CloseHandle(event).unwrap() };
+    }
 }

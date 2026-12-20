@@ -378,6 +378,9 @@ fn main() -> Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         RoInitialize(RO_INIT_MULTITHREADED)?
     }
+    if let Some(name) = std::env::args().nth(2) {
+        skyfall_windows::hook::report_movement_to(&name)?;
+    }
     skyfall_windows::hook::start();
     skyfall_windows::cancel::init(&std::env::args().nth(1).ok_or("missing cancel event")?)?;
     let mut session = Session {
