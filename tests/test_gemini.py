@@ -3,7 +3,10 @@
 import json
 import socket
 
-import httpx
+try:
+    import httpx
+except ModuleNotFoundError:
+    httpx = None
 import httpx2
 import pytest
 from pydantic import ValidationError
@@ -93,7 +96,8 @@ def test_google_sdk_requests(monkeypatch):
         backend = httpx2 if isinstance(request, httpx2.Request) else httpx
         return backend.Response(200, json=data, request=request)
 
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
+    if httpx is not None:
+        monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
     monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", transport)
     monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "https://invalid.example.org")
     assert gemini.models("fixture-key") == ["gemini-test"]
@@ -115,7 +119,8 @@ def test_google_error_no_retries(monkeypatch, code):
             request=request,
         )
 
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
+    if httpx is not None:
+        monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
     monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", transport)
     with pytest.raises(RuntimeError, match=f"HTTP {code}") as caught:
         gemini.models("fixture-key")
