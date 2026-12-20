@@ -8,6 +8,8 @@ The MIT grant covers the project's own code. Separate terms apply to dependencie
 
 ## Evidence from the build environment
 
+The Windows practice update adds google-genai 3.12.0 (Apache-2.0), keyring 25.7.0 (MIT), pydantic 2.14.4 (MIT) and Pillow 13.0.0 (MIT-CMU) according to installed package metadata. The [Windows environment pins](../scripts/windows-x64-py312.lock) include runtime and test/build dependencies. Reconcile transitive packages, native libraries and upstream notices with the final archive before distribution. Hosted Gemini and NVIDIA access does not bundle the hosted model weights.
+
 Checked the declared Python dependencies and their installed dependency closure, the Windows-filtered locked Cargo graph, [build script](../scripts/build_windows.ps1), [MSI packager](../scripts/package_msi.py), and the existing unpacked `build/v2/output/Skyfall` tree. This tree predates the changes. No claim is made about the contents of a newly signed installer.
 
 | Component | Evidence and follow-up |

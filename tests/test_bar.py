@@ -6,7 +6,7 @@ import pytest
 import win32event
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication
 
 from skyfall.audio import control
 from skyfall.desktop import window
@@ -57,6 +57,8 @@ def test_run_to_orb_and_replan(monkeypatch, source):
         bar.goal.setText("first request")
         bar.run_btn.click()
         assert "allow cloud" in bar.status.text() and not requests
+        # Exercise the original session-consent run while the UI thread is blocked.
+        bar.review_each.setChecked(False)
         bar.cloud.setChecked(True)
         bar.run_btn.click()
         assert ready.wait(2)
@@ -163,7 +165,9 @@ def test_bar_startup_and_controls(monkeypatch):
         bar.goal.returnPressed.emit()
         assert "Describe" in bar.status.text()
         bar.goal.setText("list windows")
-        next(b for b in bar.findChildren(QPushButton) if b.text() == "Local").click()
+        bar.more_btn.click()
+        bar.local_btn.click()
+        bar.run_btn.click()
         assert bar.status.text() == "No windows"
         assert not bar.cloud.isChecked()
         bar.mic_btn.click()

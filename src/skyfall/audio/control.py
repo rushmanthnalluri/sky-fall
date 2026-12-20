@@ -38,18 +38,21 @@ def digits(text):
 
 class Control(QObject):
     received = Signal(str, float, float)
+    held = Signal(str, float, float)
 
     def __init__(self, bar):
         super().__init__(bar if isinstance(bar, QObject) else None)
         self.bar = bar
         self.received.connect(self.handle)
+        self.held.connect(self.handle_held)
         self.continuous = False
         self.pending = None
+        self.held_target = None
         self.paused = False
         self.last = []
         self.flows = []
         self.current = None
-        self.speech = Speech(self.received.emit, bar.done.emit)
+        self.speech = Speech(self.received.emit, bar.done.emit, self.held.emit)
 
     def ask(self, text, state):
         if self.pending:
@@ -68,7 +71,7 @@ class Control(QObject):
         else:
             panel.setStyleSheet(
                 "QFrame#panel{background:#fafbfd;border:1px solid #cdd7e8;border-radius:18px;color:#1b1c20}"
-                "QLabel#heading{font-weight:600;font-size:14px}QPushButton#primary{background:#1858bc;color:white;border-radius:12px;padding:6px 14px}"
+                "QLabel#heading{font-weight:600;font-size:10.5pt}QPushButton#primary{background:#1858bc;color:white;border-radius:12px;padding:6px 14px}"
                 "QPushButton#stop{background:#b33536;color:white;border-radius:12px;padding:6px 14px}"
             )
         lay = QVBoxLayout(panel)
@@ -115,9 +118,16 @@ class Control(QObject):
             state[1] = allow
             state[0].set()
 
-    def handle(self, text, confidence, started):
+    def handle_held(self, text, confidence, started):
         try:
-            self.execute(text, confidence, started)
+            if self.speech.mode != "muted":
+                self.handle(text, confidence, started, held=True)
+        finally:
+            self.held_target = None
+
+    def handle(self, text, confidence, started, *, held=False):
+        try:
+            self.execute(text, confidence, started, held=held)
         except Exception as error:  # noqa: BLE001
             self.bar.finish(
                 str(error)
@@ -138,10 +148,10 @@ class Control(QObject):
             choices.extend([(Path(app).stem, h), (gui.GetWindowText(h), h)])
         return items[match(name.removesuffix(" dialog"), choices)]
 
-    def execute(self, text, confidence, started, *, typed=False):
+    def execute(self, text, confidence, started, *, typed=False, held=False):
         bar = self.bar
         ptt = getattr(self.speech, "mode", "wake") == "ptt"
-        cmd = command(text, typed or self.continuous or ptt)
+        cmd = command(text, typed or self.continuous or ptt or held)
         if typed and (not cmd or cmd.startswith(("cloud ", "model task ", "guide "))):
             raise RuntimeError("Enter a local command, or select Run or Guide for cloud tasks")
         if typed and self.pending:
@@ -171,6 +181,14 @@ class Control(QObject):
             bar.finish("Paused" if self.paused else "Resumed")
             return
         if not cmd or confidence < 0.65:
+            if (held or cmd) and not bar.busy():
+                bar.status.setText("Didn't catch that. Hold to talk, say “help”, then release.")
+            return
+        if cmd in ("show conversation", "hide conversation"):
+            if cmd == "show conversation":
+                bar.sidebar.open()
+            else:
+                bar.sidebar.hide()
             return
         if cmd.startswith("update ") and bar.worker and bar.worker.is_alive():
             bar.update_goal(cmd[7:].strip())
@@ -196,9 +214,14 @@ class Control(QObject):
                 bar.stop()
                 bar.finish("Stopped. Say undo again after checking the target.")
             return
+        if cmd in ("practice", "open practice"):
+            bar.open_practice()
+            return
         if cmd == "help":
+            if hasattr(bar, "show_help"):
+                bar.show_help()
             bar.finish(
-                "Say Skyfall, then list windows, switch to Chrome, open Excel, list workflows, replay name, scroll down, click, right click, double click, guide task, press control S, type a draft, or continuous mode. Say stop at any time."
+                "Try Skyfall list windows, Skyfall scroll down, or Skyfall switch to Chrome. Say stop to cancel."
             )
             return
         if cmd in ("continuous mode", "wake mode", "push to talk", "mute microphone"):
@@ -310,7 +333,25 @@ class Control(QObject):
                     raise RuntimeError("Select one target window")
                 target = scope[0]
             else:
-                target = windows().get(gui.GetForegroundWindow())
+                foreground = gui.GetForegroundWindow()
+                live = windows()
+                target = live.get(foreground)
+                if held and self.held_target:
+                    expected = self.held_target
+                    self.held_target = None
+                    if (foreground not in (int(bar.winId()), expected[0]["hwnd"])
+                            or live.get(expected[0]["hwnd"]) != expected):
+                        raise RuntimeError("Target changed. Choose the app and try again.")
+                    target = expected
+                explicit = held or ptt or bool(command(text))
+                if (explicit and not cmd.startswith(("model task ", "cloud task ", "cloud guide ", "guide ",
+                                                     "type ", "use secret ", "press ", *(c[0] for c in CLICKS)))
+                        and " then " not in cmd and cmd not in SCROLL
+                        and not shortcut(target[1] if target else "", cmd)):
+                    bar.voice_draft(cmd)
+                    return
+                if held and not target and foreground == int(bar.winId()):
+                    raise RuntimeError("Select one app before using Hold to talk.")
             if not target:
                 raise RuntimeError("Switch to the target application first")
             b, app = target
@@ -354,7 +395,7 @@ class Control(QObject):
                             continue
                         chord = shortcut(app, phrase)
                         if not chord:
-                            raise RuntimeError("Unknown command. Say Skyfall help.")
+                            raise RuntimeError("No matching offline command. Say Skyfall help or choose Run for an AI task.")
                         jobs.append((b, "shortcut", {"chord": chord}))
         if not 1 <= len(jobs) <= 16:
             raise RuntimeError("Too many steps")
@@ -371,6 +412,8 @@ class Control(QObject):
             try:
                 with bar.surface as surface:
                     engine = Engine(surface, [b for b, _, _ in jobs], bar.approve)
+                    if hasattr(bar, "indicated"):
+                        engine.indicate = bar.indicated.emit
                     bar.engine = engine
                     for b, op, args in jobs:
                         if engine.paused.is_set():

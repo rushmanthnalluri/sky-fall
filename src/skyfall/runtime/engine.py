@@ -156,12 +156,16 @@ class Engine:
         self.owners={}
         self.steering = Steering()
         self.steering.mouse_moved = getattr(surface, "mouse_moved", None)
-        self.surface.input_guard = self.steering.dispatch
+        self.surface.input_guard = self.commit
         self.paused = self.steering
         self.updates = self.steering
         self.action_delay = 0
         self.progress = None
+        self.review = None
+        self.audit = None
+        self.deadline = None
         self.annotate = None
+        self.indicate = None
         self.targets = {i: b for i, (b, _) in enumerate(self.scope.values(), 1)}
 
     def observe(self, b):
@@ -206,6 +210,11 @@ class Engine:
             decision = "confirm"
         if decision in ("deny", "handoff"):
             raise RuntimeError("Protected or unsupported action. Choose another control or switch windows.")
+        if self.review:
+            label = (node or {}).get("name", "")
+            if financial or re.search(r"\b(password|pay|send|delete|purchase|transfer|security|permission|install|checkout)\b", label, re.IGNORECASE):
+                raise RuntimeError("Finish this protected action manually.")
+            decision = "confirm"
         if op == "set_text" and decision == "allow" and not secret:
             # Do not reuse volatile tree indexes after network latency. Require one identical
             # editor in the same native document context, then consume its fresh grant.
@@ -221,12 +230,13 @@ class Engine:
             obs, node = fresh, hits[0]
         if decision == "confirm":
             start = time.monotonic()
-            prompt = f"{app}\n{gui.GetWindowText(b['hwnd'])}\n{node['name']} · {op}\n" + (
+            target_label = node["name"] if node else "Window"
+            prompt = f"{app}\n{gui.GetWindowText(b['hwnd'])}\n{target_label} · {op}\n" + (
                 "Stored secret" if secret else str(args)
             )
             if point:
                 prompt = (
-                    f"{Path(app).stem}\n{gui.GetWindowText(b['hwnd'])[:60]}\n{node['name'][:55]} {op} "
+                    f"{Path(app).stem}\n{gui.GetWindowText(b['hwnd'])[:60]}\nUses your mouse · {node['name'][:55]} {op} "
                     + ", ".join(str(v) for v in args.values())
                 )
             if financial:
@@ -235,15 +245,19 @@ class Engine:
                     + context[max(0, financial.start() - 80) : financial.end() + 140]
                 )
             with self.steering.approval():
-                if not self.approve(prompt) or time.monotonic() - start > 30:
+                approved = self.approve(prompt) and time.monotonic() - start <= 30
+                if self.audit:
+                    self.audit(op, "Approved once" if approved else "Rejected or expired", "Pending" if approved else "No input")
+                if not approved:
                     raise RuntimeError("Approval denied or expired")
             self.steering.check()
             guard(b)
             after = self.observe(b)
             if (
                 after.get("files")!=obs.get("files") or after["stamp"] != obs["stamp"]
-                or (point and after["image"] != obs["image"])
-                or (not point and not any(n["id"] == node["id"] and n == node for n in after["nodes"]))
+                or ((point or self.review) and after["image"] != obs["image"])
+                or (self.review and after["region"] != obs["region"])
+                or (not point and node and not any(n["id"] == node["id"] and n == node for n in after["nodes"]))
             ):
                 raise RuntimeError("Approval invalidated")
         if self.surface.cancelled.is_set():
@@ -269,6 +283,15 @@ class Engine:
                 text=args.get("text", args.get("chord", "")),
                 hold=args.get("ms", 0),
             )
+        # Mark completed input only. The cue never determines or delays dispatch.
+        if self.indicate and not self.private and obs.get("region"):
+            rect = node.get("rect") if node else None
+            if point or rect:
+                if point:
+                    x, y = point[2:4] if op == "drag" else point[:2]
+                else:
+                    x, y = rect[0] + rect[2] / 2, rect[1] + rect[3] / 2
+                self.indicate(self, b, self.steering.planned, (obs["region"][0] + x, obs["region"][1] + y))
         if secret:
             guard(b)
             return None
@@ -328,6 +351,7 @@ class Engine:
     def commit(self):
         """Check movement, revision and cancellation at the point of no return."""
         with self.steering.dispatch():
+            self.check_time()
             if self.surface.cancelled.is_set():
                 raise RuntimeError("Stopped")
             yield
@@ -336,14 +360,23 @@ class Engine:
         with self.commit():
             pass
 
+    def check_time(self):
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise RuntimeError("Two-minute limit reached")
+
     def run(self, b, goal, guide=None, recording=None):
         obs = None
         history = []
         budget = min(96, max(20, len(goal.split()) * 2))
+        if self.review:
+            budget = 10
+            self.deadline = time.monotonic() + 120
         consecutive = 0
         step = 0
         while step < budget:
+            self.check_time()
             while (plan := self.steering.begin()) is None:
+                self.check_time()
                 if self.surface.cancelled.wait(0.1):
                     raise RuntimeError("Stopped")
             if self.private:
@@ -369,7 +402,20 @@ class Engine:
             }
             if self.progress:
                 self.progress(f"Planning · Step {step + 1}")
-            op, args = self.planner.choose(task, obs)
+            outgoing = obs
+            if self.review:
+                try:
+                    with self.steering.approval():
+                        outgoing = self.review(self, task, obs)
+                    self.check_dispatch()
+                    guard(b)
+                except Replan:
+                    continue
+                if not outgoing:
+                    raise RuntimeError("Sharing declined or expired")
+                if self.audit:
+                    self.audit("Share frame" if outgoing["image"] else "Share controls", "Approved once", "Requested")
+            op, args = self.planner.choose(task, outgoing)
             if op not in ("finish", "stop") and self.action_delay:
                 self.surface.cancelled.wait(self.action_delay)
             try:
@@ -377,7 +423,9 @@ class Engine:
             except Replan:
                 continue
             guard(b)
-            if op in ANNOTATIONS:
+            if self.audit:
+                self.audit(op, "Proposed", "Pending")
+            if op in ANNOTATIONS or op == "reply":
                 validate(op, args)
                 if not self.annotate:
                     raise RuntimeError("No annotation overlay available")
@@ -393,10 +441,16 @@ class Engine:
                     feedback = self.annotate(self, b, region, op, args)
                 except Replan:
                     continue
+                if self.audit:
+                    self.audit(op, "Session", "Displayed")
+                if op == "reply":
+                    return "Reply in the conversation sidebar."
                 history.append([op, "overlay", args, feedback])
                 step += 1
                 continue
             if op == "activate":
+                if self.review:
+                    raise RuntimeError("Switch apps manually and start a new reviewed task.")
                 target = self.targets.get(args["window"])
                 if not target or target == b or guide:
                     raise RuntimeError("Unavailable transition")
@@ -417,12 +471,15 @@ class Engine:
                     raise RuntimeError("No guide target")
                 return guide(obs["region"], node["rect"], op)
             if self.progress:
-                self.progress(f"Step {step + 1} · {op.replace('_', ' ').capitalize()}")
+                device = " · Uses your mouse" if op in SPATIAL else ""
+                self.progress(f"Step {step + 1} · {op.replace('_', ' ').capitalize()}{device}")
             try:
                 post = self.perform(b, obs, op, args)
             except Replan:
                 continue
             except RuntimeError as error:
+                if self.review:
+                    raise
                 if str(error) not in ("stale", "no change") or consecutive >= 1:
                     raise
                 consecutive += 1
@@ -434,6 +491,8 @@ class Engine:
             consecutive = 0
             step += 1
             history.append([op, "observed change", node["name"][:50] if node else ""])
+            if self.audit:
+                self.audit(op, "Executed", "Observed change")
             b = post["binding"]
             if recording is not None and op not in SPATIAL:
                 recording.append(

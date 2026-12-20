@@ -199,6 +199,9 @@ class Stroke(QWidget):
             selection_border(painter, self)
 
 
+LABEL_COLORS = {**INK_COLORS, "black": "#141414", "white": "#ffffff", "orange": "#ff8a32"}
+
+
 class Note(QLabel):
     selected = False
 
@@ -206,13 +209,15 @@ class Note(QLabel):
         super().__init__(None, PASSIVE)
         self.color = color
         self.background = background
+        self.text_color = None
+        self.background_color = None
         self.font_size = size
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setTextFormat(Qt.PlainText)
         self.setText(text)
         self.setWordWrap(True)
         self.setMaximumWidth(320)
-        self.setStyleSheet(f"background:transparent;color:#352c15;padding:12px;font:{size}px 'Segoe UI'")
+        self.setStyleSheet(f"background:transparent;color:#352c15;padding:12px;font:{size * 0.75:g}pt 'Segoe UI'")
         self.adjustSize()
         self.base_size = self.size()
 
@@ -227,11 +232,13 @@ class Note(QLabel):
             accent = QColor(INK_COLORS[self.color])
             if self.background:
                 painter.setPen(accent)
-                painter.setBrush(QColor.fromRgb(*(round(185 + v * 0.27) for v in accent.getRgb()[:3])))
+                tint = QColor.fromRgb(*(round(185 + v * 0.27) for v in accent.getRgb()[:3]))
+                painter.setBrush(QColor(LABEL_COLORS[self.background_color]) if self.background_color else tint)
                 painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 10, 10)
             selection_border(painter, self)
             painter.scale(self.width() / self.base_size.width(), self.height() / self.base_size.height())
-            painter.setPen(QColor("#352c15") if self.background else accent)
+            ink = QColor("#352c15") if self.background else accent
+            painter.setPen(QColor(LABEL_COLORS[self.text_color]) if self.text_color else ink)
             painter.drawText(
                 QRect(QPoint(), self.base_size).adjusted(12, 10, -12, -10),
                 Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap | Qt.TextWrapAnywhere,
@@ -375,7 +382,7 @@ class Annotations(QObject):
         self.close.setAccessibleName("Remove annotation")
         self.close.setFixedSize(24, 24)
         self.close.setStyleSheet(
-            "background:#252930;color:white;border:none;border-radius:12px;font:18px 'Segoe UI'"
+            "background:#252930;color:white;border:none;border-radius:12px;font:13.5pt 'Segoe UI'"
         )
         self.close.clicked.connect(self.remove)
         self.current = None
@@ -587,6 +594,10 @@ class Annotations(QObject):
                 item.setMaximumWidth(max(320, target.width()))
                 item.setGeometry(target)
                 item.color = args.get("color", item.color)
+                item.text_color = args.get("text_color", item.text_color)
+                if "background_color" in args:
+                    item.background = True
+                    item.background_color = args["background_color"]
             item.update()
         return {"transformed": len(changes)}
 
@@ -669,6 +680,8 @@ class Annotations(QObject):
         elif op == "place_label":
             size = max(1, round(args["size"] / scale)) if "size" in args else 15
             item = Note(args["text"], args.get("color", "yellow"), size, args.get("background", True))
+            item.text_color = args.get("text_color")
+            item.background_color = args.get("background_color")
             if item.height() > area.height() or item.width() > area.width():
                 item.deleteLater()
                 raise RuntimeError("Label too large for this screen. Shorten it or reduce size.")

@@ -34,6 +34,52 @@ def session(monkeypatch):
     return engine, binding
 
 
+def test_review_rejects_superseded_share(session):
+    engine, b = session
+    shown = []
+
+    def review(engine, task, obs):
+        shown.append(task["request"])
+        if len(shown) == 1:
+            engine.updates.put("new")
+        return obs
+
+    engine.review = review
+    engine.planner.choose.return_value = "finish", {}
+    engine.run(b, "old")
+    assert len(shown) == 2 and "new" in shown[-1]
+    engine.planner.choose.assert_called_once()
+    assert "new" in engine.planner.choose.call_args.args[0]["request"]
+    engine.surface.ask.assert_not_called()
+
+
+def test_review_deadline_blocks_late_dispatch(session):
+    engine, b = session
+    engine.review = lambda engine, task, obs: obs
+
+    def delayed(task, obs):
+        engine.deadline = 0
+        return "focus", {"id": 1}
+
+    engine.planner.choose = delayed
+    with pytest.raises(RuntimeError, match="Two-minute"):
+        engine.run(b, "focus field")
+    engine.approve.assert_not_called()
+    engine.surface.ask.assert_not_called()
+    with pytest.raises(RuntimeError, match="Two-minute"), engine.surface.input_guard():
+        pytest.fail("A late dispatch was accepted")
+
+
+def test_review_ten_step_cap(session):
+    engine, b = session
+    engine.review = lambda engine, task, obs: obs
+    engine.perform = Mock(side_effect=lambda b, obs, op, args: obs)
+    engine.planner.choose.return_value = "focus", {"id":1}
+    with pytest.raises(RuntimeError, match="Step limit"):
+        engine.run(b, "fixture")
+    assert engine.perform.call_count == 10
+
+
 @pytest.mark.parametrize("interrupt", ["pause", "update"])
 def test_interrupt_last_step_replans_without_dispatch(session, interrupt):
     engine, b = session
@@ -216,3 +262,38 @@ def test_approval_pointer_motion_does_not_force_an_approval_loop():
     steering.check()
     with pytest.raises(runtime.Replan):
         steering.check()
+
+
+@pytest.mark.parametrize(("op", "args", "point", "tip"), [
+    ("drag", {"x1": 1, "y1": 2, "x2": 32, "y2": 56}, [1, 2, 32, 56, 0, 1], (42, 76)),
+    ("click", {"x": 5, "y": 6, "button": "left", "count": 1}, [5, 6, 0, 0, 0, 1], (15, 26)),
+    ("scroll", {"x": 5, "y": 6, "dx": 0, "dy": -1}, [5, 6, 0, -1, 0, 1], (15, 26)),
+    ("hover", {"x": 5, "y": 6}, [5, 6, 0, 0, 0, 1], (15, 26)),
+])
+def test_cursor_does_not_replace_native_dispatch(session, monkeypatch, op, args, point, tip):
+    engine, b = session
+    obs = engine.observe(b)
+    monkeypatch.setattr(runtime, "verify", lambda *_: obs)
+    engine.indicate = Mock()
+    if op != "hover":
+        engine.approve.return_value = False
+        with pytest.raises(RuntimeError, match="denied"):
+            engine.perform(b, obs, op, args)
+        assert "Uses your mouse" in engine.approve.call_args.args[0]
+        engine.indicate.assert_not_called()
+        engine.surface.ask.assert_not_called()
+        engine.approve.return_value = True
+    engine.perform(b, obs, op, args)
+    engine.surface.ask.assert_called_once_with(b, op, point=point)
+    engine.indicate.assert_called_once_with(engine, b, 0, tip)
+
+
+def test_control_indication_requires_no_pointer_dispatch(session, monkeypatch):
+    engine, b = session
+    obs = engine.observe(b)
+    obs["nodes"][0]["aid"] = "test"
+    monkeypatch.setattr(runtime, "verify", lambda *_: obs)
+    engine.indicate = Mock()
+    engine.perform(b, obs, "focus", {"id": 1})
+    engine.surface.ask.assert_called_once_with(b, "focus", id=1, text="", hold=0)
+    engine.indicate.assert_called_once_with(engine, b, 0, (25, 35))

@@ -52,6 +52,26 @@ def test_exact_label_edit_and_ownership(monkeypatch, text):
         app.processEvents()
 
 
+def test_independent_text_and_card_colors():
+    app = QApplication.instance() or QApplication([])
+    marks = Annotations(Guide())
+    try:
+        args = {"x": 25, "y": 50, "text": "Test", "size": 30, "text_color": "white", "background_color": "black"}
+        planner.validate("place_label", args)
+        marks.render({"hwnd": 1}, [0, 0, 550, 400], "place_label", args)
+        app.processEvents()
+        card = marks.items[0]
+        image = card.grab().toImage()
+        assert image.pixelColor(8, 12).name() == "#141414"
+        assert any(image.pixelColor(x, y).name() == "#ffffff"
+                   for x in range(8, image.width()-8) for y in range(8, image.height()-8))
+        with pytest.raises(ValueError):
+            planner.validate("place_label", dict(args, text_color="url(invalid)"))
+    finally:
+        marks.clear()
+        app.processEvents()
+
+
 def test_label_background_and_size_render():
     app = QApplication.instance() or QApplication([])
     marks = Annotations(Guide())
@@ -65,7 +85,7 @@ def test_label_background_and_size_render():
         assert card.grab().toImage().pixelColor(8, 12).alpha() > 0
         pixels = text.grab().toImage()
         assert pixels.pixelColor(8, 12).alpha() == 0
-        assert text.font().pixelSize() > card.font().pixelSize()
+        assert text.font().pointSizeF() > card.font().pointSizeF() > 0
         assert any(
             pixels.pixelColor(x, y).alpha() > 0
             for x in range(pixels.width())
@@ -227,11 +247,17 @@ def test_provider_calls_render_and_clear_marks(monkeypatch, provider, mode, scop
     monkeypatch.setattr(engine, "guard", lambda b: None)
     monkeypatch.setattr(engine, "identity", lambda h: target)
     monkeypatch.setattr(engine, "excluded", lambda app: False)
+    from PIL import Image
+
+    image = io.BytesIO()
+    Image.new("RGB", (500, 350), "orange").save(image, "JPEG")
     monkeypatch.setattr(
         engine.Engine,
         "observe",
-        lambda self, b: {"region": [50, 60, 500, 350], "image": b"fixture", "nodes": []},
+        lambda self, b: {"region": [50, 60, 500, 350], "image": image.getvalue(), "nodes": []},
     )
+    monkeypatch.setattr(window, "vault", Mock(return_value="test-only"))
+    monkeypatch.setattr(planner, "vault", Mock(return_value="test-only"))
     perform = Mock(side_effect=AssertionError("Unexpected desktop input"))
     monkeypatch.setattr(engine.Engine, "perform", perform)
     monkeypatch.setenv(provider.upper() + "_API_KEY", "test-only")
@@ -269,7 +295,8 @@ def test_provider_calls_render_and_clear_marks(monkeypatch, provider, mode, scop
             tools = [tool["function"] for tool in payload["tools"]]
             prompt = payload["messages"][1]["content"][0]["text"]
         assert set(planner.ANNOTATIONS) <= {t["name"] for t in tools}
-        fields = next(t for t in tools if t["name"] == "draw_stroke")["parameters"]["properties"]
+        key = "parametersJsonSchema" if provider == "Gemini" else "parameters"
+        fields = next(t for t in tools if t["name"] == "draw_stroke")[key]["properties"]
         assert fields["points"]["items"]["required"] == ["x", "y"]
         received.append(json.loads(prompt)["goal"])
         op, args = next(calls)
@@ -311,7 +338,7 @@ def test_provider_calls_render_and_clear_marks(monkeypatch, provider, mode, scop
         bar.note_btn.click()
         QTest.mouseClick(marks.placement, Qt.LeftButton, pos=QPoint(10, 220))
         manual = marks.items[0]
-        bar.vendor.setCurrentText(provider)
+        bar.vendor.setCurrentIndex(bar.vendor.findData(provider))
         bar.model.setText("fixture-model")
         bar.speed.setCurrentText("Fast")
         bar.cloud.setChecked(True)
@@ -321,9 +348,15 @@ def test_provider_calls_render_and_clear_marks(monkeypatch, provider, mode, scop
         )
         bar.start(mode)
         deadline = time.monotonic() + 4
+        reviews = 0
         while bar.busy() and time.monotonic() < deadline:
             QTest.qWait(10)
+            if bar.review_panel:
+                assert "Draw, label" in bar.review_panel.details.toPlainText()
+                bar.review_panel.send.click()
+                reviews += 1
         app.processEvents()
+        assert reviews == (len(received) if provider == "Gemini" else 0)
         assert not bar.busy() and "Planner finished" in bar.status.text(), bar.status.text()
         assert [len(items) for items in snapshots] == [2, 3, 3, 4, 4, 4, 0 if scope == "screen" else 1]
         assert snapshots[0][1][0] is Stroke

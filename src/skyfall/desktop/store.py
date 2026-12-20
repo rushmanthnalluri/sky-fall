@@ -9,19 +9,43 @@ import win32crypt
 
 def vault(name, value=None):
     key = "Skyfall/v2/" + name
+    if name == "model/Gemini":
+        import pywintypes
+        from keyring.backends.Windows import WinVaultKeyring
+
+        backend = WinVaultKeyring()
+        backend.persist = win32cred.CRED_PERSIST_LOCAL_MACHINE
+        if value is not None:
+            return backend.set_password(key, "Skyfall", value)
+        password = backend.get_password(key, "Skyfall")
+        if password is None:
+            raise pywintypes.error(1168, "CredRead", "No saved key")
+        return password
     if value is not None:
         win32cred.CredWrite(
             {
                 "Type": 1,
                 "TargetName": key,
                 "UserName": "Skyfall",
-                "CredentialBlob": value.encode("utf-16le"),
+                # pywin32 accepts Unicode on write and returns UTF-16LE bytes.
+                "CredentialBlob": value,
                 "Persist": 2,
             },
             0,
         )
         return
     return win32cred.CredRead(key, 1)["CredentialBlob"].decode("utf-16le")
+
+
+def delete(name):
+    import pywintypes
+
+    key = "Skyfall/v2/" + name
+    try:
+        win32cred.CredDelete(key, 1, 0)
+    except pywintypes.error as error:
+        if error.winerror != 1168:
+            raise
 
 
 def directory():

@@ -39,6 +39,133 @@ OBS = {
 GOAL = {"request": "Show Draft"}
 
 
+@pytest.mark.parametrize("controls_only", [False, True])
+def test_nvidia_probe_and_key_scope(monkeypatch, controls_only):
+    from skyfall.runtime import nvidia
+
+    monkeypatch.setenv("OPENAI_API_KEY", "wrong")
+    monkeypatch.setenv("NVIDIA_API_KEY", "other")
+    opener = Mock()
+    monkeypatch.setattr(planner.urllib.request, "build_opener", lambda *handlers: opener)
+    catalog = {"data": [{"id": name} for name in ("nvidia/embed-qa", nvidia.VISION, nvidia.SUGGESTED, nvidia.ULTRA)]}
+    opener.open.return_value = io.BytesIO(json.dumps(catalog).encode())
+    assert nvidia.models() == [nvidia.SUGGESTED, nvidia.VISION, nvidia.ULTRA]
+    assert opener.open.call_args.args == ("https://integrate.api.nvidia.com/v1/models",)
+    call = {"function": {"name":"focus", "arguments":json.dumps({"id":1})}}
+    result = {"choices":[{"message":{"tool_calls":[call]}}]}
+    opener.open.return_value = io.BytesIO(json.dumps(result).encode())
+    assert "verified" in nvidia.probe("fixture", nvidia.SUGGESTED, controls_only)
+    request = opener.open.call_args.args[0]
+    assert request.full_url == "https://integrate.api.nvidia.com/v1/chat/completions"
+    assert request.get_header("Authorization") == "Bearer fixture"
+    assert (b"data:image/" in request.data) is not controls_only
+    assert json.loads(request.data)["model"] == nvidia.SUGGESTED
+    assert {tool["function"]["name"] for tool in json.loads(request.data)["tools"]} == {"focus", "stop"}
+    assert b"fixture" not in request.data
+
+
+@pytest.mark.parametrize(("code", "payload", "hint"), [
+    (401, {"error": {"message": "bad key"}}, "NVIDIA API key"),
+    (404, {"detail": "Not found for account"}, "unavailable for your account"),
+    (429, {"error": {"message": "rate limit"}}, "quota"),
+    (503, {"error": {"message": "content safety screening is temporarily unavailable"}}, "image screening"),
+    (400, {"detail": "DEGRADED function cannot be invoked"}, "degraded"),
+    (400, {"message": "multimodal processing is not enabled"}, "text-only"),
+])
+def test_nvidia_error_sanitized(monkeypatch, code, payload, hint):
+    from skyfall.runtime import nvidia
+
+    body = io.BytesIO(json.dumps(payload).encode())
+    opener = Mock()
+    opener.open.side_effect = planner.urllib.error.HTTPError("fixture", code, "secret-msg", {}, body)
+    monkeypatch.setattr(planner.urllib.request, "build_opener", lambda *args: opener)
+    with pytest.raises(RuntimeError, match=hint) as caught:
+        nvidia.probe("fixture-key", nvidia.SUGGESTED, False)
+    assert "secret-msg" not in str(caught.value) and "fixture-key" not in str(caught.value)
+
+
+def test_key_mismatch_and_remove(bar, monkeypatch):
+    stored = {"model/Gemini": "nvapi-fixture-wrong-prefix"}
+    monkeypatch.setattr(window, "vault", lambda name, val=None: stored.__setitem__(name, val) if val is not None else stored[name])
+    monkeypatch.setattr(window, "vault_delete", lambda name: stored.pop(name, None))
+    bar.vendor.setCurrentIndex(bar.vendor.findData("Gemini"))
+    monkeypatch.setattr(window.QInputDialog, "getText", lambda *a: ("nvapi-another-wrong-key", True))
+    with pytest.raises(ValueError, match="another service"):
+        bar.key()
+    assert stored["model/Gemini"] == "nvapi-fixture-wrong-prefix"
+    monkeypatch.setenv("GEMINI_API_KEY", "fixture-env-gemini")
+    bar.cloud.setChecked(True)
+    assert not bar.cloud.isChecked() and "another service" in bar.status.text()
+    assert bar.remove_key_btn.isVisible()
+    bar.remove_key_btn.click()
+    assert "model/Gemini" not in stored and not bar.remove_key_btn.isVisible()
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_nvidia_timeout_is_explained(monkeypatch, wrapped):
+    import urllib.error
+
+    from skyfall.runtime import nvidia
+
+    error = TimeoutError()
+    if wrapped:
+        error = urllib.error.URLError(error)
+    opener = Mock()
+    opener.open.side_effect = error
+    monkeypatch.setattr(planner.urllib.request, "build_opener", lambda *handlers: opener)
+    with pytest.raises(RuntimeError, match="NVIDIA timed out"):
+        nvidia.probe("fixture", nvidia.SUGGESTED, False)
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_gemini_desktop_saved_key_overrides_environment(bar, monkeypatch, stored):
+    monkeypatch.setenv("GEMINI_API_KEY", "fixture-environment")
+    lookup = Mock(return_value="fixture-saved")
+    if not stored:
+        lookup.side_effect = planner.pywintypes.error(1168, "CredRead", "not found")
+    monkeypatch.setattr(window, "vault", lookup)
+    monkeypatch.setattr(planner, "vault", lookup)
+    bar.vendor.setCurrentIndex(bar.vendor.findData("Gemini"))
+    bar.cloud.setChecked(True)
+    bar.complete_setup()
+    assert ("Saved key" if stored else "Environment key") in bar.status.text()
+    client = bar.configured_planner()
+    reply = {"candidates": [{"content": {"parts": [{"functionCall": {"name": "focus", "args": {"id": 1}}}]}}]}
+    opener = Mock()
+    opener.open.return_value = io.BytesIO(json.dumps(reply).encode())
+    monkeypatch.setattr(planner.urllib.request, "build_opener", lambda *args: opener)
+    assert client.choose(GOAL, OBS) == ("focus", {"id": 1})
+    request = opener.open.call_args.args[0]
+    assert request.get_header("X-goog-api-key") == ("fixture-saved" if stored else "fixture-environment")
+    if stored:
+        lookup.side_effect = OSError("key removed")
+        with pytest.raises(RuntimeError, match="Store a Gemini"):
+            client.choose(GOAL, OBS)
+        opener.open.assert_called_once()
+
+
+@pytest.mark.parametrize(("code", "message", "hint"), [
+    (400, "API key not valid", "rejected the API key"),
+    (400, "tools[0].function_declarations", "tool definitions"),
+    (400, "free tier", "billing"),
+    (403, "forbidden", "permissions"),
+    (404, "missing", "Choose a Gemini model"),
+    (429, "limited", "quota"),
+    (400, "unknown", "request settings"),
+])
+def test_gemini_error_sanitized(monkeypatch, code, message, hint):
+    monkeypatch.setenv("GEMINI_API_KEY", "fixture-only")
+    body = io.BytesIO(json.dumps({"error": {"message": message + " private-goal fixture-only"}}).encode())
+    opener = Mock()
+    opener.open.side_effect = planner.urllib.error.HTTPError("fixture", code, "private-goal", {}, body)
+    monkeypatch.setattr(planner.urllib.request, "build_opener", lambda *args: opener)
+    with pytest.raises(RuntimeError, match=hint) as caught:
+        planner.Planner("Gemini", "fixture").choose(GOAL, OBS)
+    assert "private-goal" not in str(caught.value) and "fixture-only" not in str(caught.value)
+    assert body.closed
+    opener.open.assert_called_once()
+
+
 def test_provider_profiles_reset_consent_and_isolate_credentials(bar, monkeypatch):
     assert not bar.cloud.isChecked() and bar.configured_planner() is None
     bar.cloud.setChecked(True)
@@ -47,8 +174,9 @@ def test_provider_profiles_reset_consent_and_isolate_credentials(bar, monkeypatc
     monkeypatch.setattr(window, "vault", stored)
     monkeypatch.setattr(window.QInputDialog, "getText", lambda *a: ("fixture-key", True))
     for name, credential in [("OpenAI Responses", "OpenAI"), ("Anthropic", "Anthropic")]:
-        bar.vendor.setCurrentText(name)
-        assert not bar.model.text() and not bar.cloud.isChecked()
+        bar.vendor.setCurrentIndex(bar.vendor.findData(name))
+        assert bar.model.text() in {'gpt-5.4-mini', 'claude-haiku-4-5-20251001'}
+        assert not bar.cloud.isChecked()
         bar.key_btn.click()
         stored.assert_called_with("model/" + credential, "fixture-key")
         bar.model.setText("test-" + credential)
@@ -56,7 +184,9 @@ def test_provider_profiles_reset_consent_and_isolate_credentials(bar, monkeypatc
         assert bar.configured_planner().provider == name
         bar.model.setText("other-" + credential)
         assert bar.configured_planner() is None
-    bar.vendor.setCurrentText("Ollama")
+    bar.vendor.setCurrentIndex(bar.vendor.findData("Ollama"))
+    assert not bar.port.isVisible()
+    bar.advanced.click()
     assert bar.port.isVisible() and bar.port.value() == 11434 and not bar.key_btn.isVisible()
     bar.key()
     assert stored.call_count == 2
@@ -67,11 +197,11 @@ def test_provider_profiles_reset_consent_and_isolate_credentials(bar, monkeypatc
     bar.cloud.setChecked(True)
     bar.controls_only.click()
     assert not bar.cloud.isChecked() and "images" not in bar.cloud.text()
-    bar.vendor.setCurrentText("LM Studio")
+    bar.vendor.setCurrentIndex(bar.vendor.findData("LM Studio"))
     assert bar.port.value() == 1234 and not bar.model.text()
-    bar.vendor.setCurrentText("Ollama")
+    bar.vendor.setCurrentIndex(bar.vendor.findData("Ollama"))
     assert bar.model.text() == "my-model:7b" and bar.controls_only.isChecked() and bar.port.value() == 12500
-    bar.vendor.setCurrentText("OpenAI Responses")
+    bar.vendor.setCurrentIndex(bar.vendor.findData("OpenAI Responses"))
     assert bar.model.text() == "other-OpenAI" and bar.key_btn.isVisible() and not bar.port.isVisible()
     assert not bar.cloud.isChecked()
     bar.lock_provider(True)
@@ -81,7 +211,7 @@ def test_provider_profiles_reset_consent_and_isolate_credentials(bar, monkeypatc
 @pytest.mark.parametrize("provider", ["OpenAI Responses", "Anthropic"])
 @pytest.mark.parametrize("controls_only", [False, True])
 def test_hosted_request_through_settings(bar, monkeypatch, provider, controls_only):
-    bar.vendor.setCurrentText(provider)
+    bar.vendor.setCurrentIndex(bar.vendor.findData(provider))
     bar.model.setText("fixture-model")
     bar.controls_only.setChecked(controls_only)
     bar.cloud.setChecked(True)
@@ -178,7 +308,7 @@ def test_real_loopback_transport_no_cloud_keys_or_proxy(bar, provider, loopback,
     monkeypatch.setenv("NO_PROXY", "")
     vault = Mock(side_effect=AssertionError("unexpected credential lookup"))
     monkeypatch.setattr(planner, "vault", vault)
-    bar.vendor.setCurrentText(provider)
+    bar.vendor.setCurrentIndex(bar.vendor.findData(provider))
     bar.port.setValue(port)
     bar.model.setText("local/test:7b")
     bar.cloud.setChecked(True)
@@ -245,7 +375,7 @@ def test_invalid_hosted_destinations(invalid):
 
 @pytest.mark.parametrize("controls_only", [False, True])
 def test_https_grant_and_key_are_bound_to_destination(bar, monkeypatch, controls_only):
-    bar.vendor.setCurrentText(hosted.HOSTED)
+    bar.vendor.setCurrentIndex(bar.vendor.findData(hosted.HOSTED))
     bar.model.setText("org/open-model")
     assert not bar.cloud.isEnabled()
     bar.endpoint.setText(URL)

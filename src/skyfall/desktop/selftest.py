@@ -27,8 +27,19 @@ def check(app):
     def run(binding):
         try:
             import sounddevice as sd
+            from keyring.backends.Windows import WinVaultKeyring
+            from PIL import Image
 
             from skyfall.audio.local import Decoder, recognizer
+            from skyfall.desktop.practice import GREETING
+            from skyfall.runtime.gemini import Step, client
+
+            WinVaultKeyring()
+            Image.new("RGB", (2, 2))
+            Step(action="type_text", text=GREETING, target="field", expected_change="greeting", reason="check")
+            with client("fixture-only") as sdk:
+                if not sdk.models:
+                    raise RuntimeError("Gemini SDK unavailable")
 
             decoder = Decoder(recognizer())
             decoder.feed(bytes(1280))

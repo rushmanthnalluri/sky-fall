@@ -27,6 +27,7 @@ class Provider:
 
 
 PROVIDERS = {
+    "NVIDIA": Provider("chat", "https://integrate.api.nvidia.com/v1/chat/completions", "NVIDIA"),
     "Gemini": Provider(
         "gemini",
         "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -42,6 +43,17 @@ PROVIDERS = {
 }
 
 
+def gemini_schema(value):
+    # Numeric bounds and 128-point arrays expand Gemini's generated grammar
+    # beyond its serving limit. Local validate() remains authoritative.
+    if isinstance(value, dict):
+        return {k: gemini_schema(v) for k, v in value.items()
+                if k not in ("minimum", "maximum", "minItems", "maxItems")}
+    if isinstance(value, list):
+        return [gemini_schema(item) for item in value]
+    return value
+
+
 def encode(provider, body, key):
     """Convert a common task to one native request. Only local routes omit authentication."""
     protocol = provider.protocol
@@ -49,6 +61,16 @@ def encode(provider, body, key):
     if protocol in {"chat", "responses"} and provider.credential:
         headers["Authorization"] = "Bearer " + key
     if protocol == "chat":
+        if provider.credential == "NVIDIA":
+            body["stream"] = False
+            body["max_tokens"] = 4096
+            body["parallel_tool_calls"] = False
+            # Text-only backends may reject even a one-part multimodal array.
+            user = body["messages"][1]
+            if len(user["content"]) == 1:
+                user["content"] = user["content"][0]["text"]
+        elif provider.credential == "OpenAI":
+            body["parallel_tool_calls"] = False
         if provider.port:
             # Some OpenAI-compatible local servers reject tool_choice=required.
             # Decode still rejects free text and multiple calls.
@@ -101,17 +123,18 @@ def encode(provider, body, key):
         parts = [{"text": text}]
         if image:
             parts.append({"inlineData": {"mimeType": "image/jpeg", "data": image.split(",", 1)[1]}})
+        # These are JSON Schema objects, not Gemini's protobuf Schema type.
+        # Keep nested schemas intact and omit parameters for zero-argument calls.
+        declarations = []
         for fn in functions:
-            params = fn["parameters"]
-            params.pop("additionalProperties")
-            if "points" in params["properties"]:
-                params["properties"]["points"]["items"].pop("additionalProperties")
-            if not params["properties"]:
-                fn.pop("parameters")
+            declaration = {"name": fn["name"]}
+            if fn["parameters"]["properties"]:
+                declaration["parametersJsonSchema"] = gemini_schema(fn["parameters"])
+            declarations.append(declaration)
         return headers, {
             "systemInstruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user", "parts": parts}],
-            "tools": [{"functionDeclarations": functions}],
+            "tools": [{"functionDeclarations": declarations}],
             "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
         }
     raise ValueError("Unsupported provider protocol")

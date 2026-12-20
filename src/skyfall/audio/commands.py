@@ -41,10 +41,20 @@ def command(text, continuous=False):
     text = " ".join(text.lower().split())
     if text in ("stop", "pause", "wait", "cancel", "undo", "resume"):
         return text
+    if text.startswith("sky falls ") and text[10:] in (
+        "help", "list windows", "practice", "show conversation", "hide conversation", *SCROLL
+    ):
+        return text[10:]
     for word in WAKE:
         if text.startswith(word):
-            return text[len(word) :]
-    return text if continuous else ""
+            text = text[len(word) :]
+            break
+    else:
+        if not continuous:
+            return ""
+    # The offline English recognizer regularly hears the isolated letter S
+    # as "us". This exact shortcut still needs the normal action approval.
+    return "press control s" if text == "press control us" else text
 
 
 def confirmation(text, confidence, started, armed, expiry):

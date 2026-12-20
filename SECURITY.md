@@ -1,5 +1,7 @@
 # Security and privacy limits
 
+The conversation panel keeps up to 64 entries in memory, including submitted requests and model replies. Treat them as sensitive. Clear the history before sharing your screen. History is not automatically included in new model requests. Model replies are rendered as plain text and cannot initiate clicks or authorizations. Local model discovery sends only an explicit request for a list of models to the selected loopback port.
+
 Use disposable data during evaluation. This build has no independent safety certification.
 
 - Starting Skyfall starts local microphone capture. Raw audio is processed in memory. Speech recognition does not identify the speaker. Audio from a nearby person, speaker or recording can issue commands. Continuous mode increases this risk. Stop is an interrupt command, not a microphone power switch. Quit to stop listening.

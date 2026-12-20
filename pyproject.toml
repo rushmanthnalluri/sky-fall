@@ -6,7 +6,8 @@ build-backend="setuptools.build_meta"
 name="skyfall"
 version="2.0.0"
 requires-python=">=3.12"
-dependencies=["PySide6-Essentials==6.10.2","pywin32>=310","vosk==0.3.45","sounddevice==0.5.6"]
+dependencies=["PySide6-Essentials==6.10.2","pywin32>=310","vosk==0.3.45","sounddevice==0.5.6",
+    "google-genai==3.12.0","keyring==25.7.0","pydantic>=2.10,<3","Pillow>=11"]
 [project.gui-scripts]
 skyfall="skyfall.desktop.window:main"
 [tool.setuptools.packages.find]

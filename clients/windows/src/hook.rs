@@ -27,6 +27,10 @@ fn report_motion(message: u32, extra: usize) {
     if message != WM_MOUSEMOVE || extra == SKYFALL_MARKER {
         return;
     }
+    report_takeover();
+}
+
+fn report_takeover() {
     if let Some(handle) = MOVEMENT.get() {
         let _ = unsafe { SetEvent(HANDLE(*handle as _)) };
     }
@@ -52,8 +56,14 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                     TAKEOVER.store(true, Ordering::SeqCst);
                     crate::cancel::trigger_local();
                 }
-            } else if DISPATCHING.load(Ordering::SeqCst) {
-                TAKEOVER.store(true, Ordering::SeqCst);
+            } else {
+                if !info.flags.contains(LLKHF_INJECTED) {
+                    // Reuse the single pause event. No key or text leaves the hook.
+                    report_takeover();
+                }
+                if DISPATCHING.load(Ordering::SeqCst) {
+                    TAKEOVER.store(true, Ordering::SeqCst);
+                }
             }
         }
     }
@@ -131,7 +141,7 @@ mod tests {
     };
 
     #[test]
-    fn only_non_skyfall_motion_requests_pause() {
+    fn physical_takeover_excludes_assistant_motion() {
         let name = format!("Local\\SkyfallMouseTest-{}", std::process::id());
         let event = unsafe { CreateEventW(None, false, false, &HSTRING::from(&name)).unwrap() };
         report_movement_to(&name).unwrap();
@@ -142,6 +152,19 @@ mod tests {
             report_motion(WM_MOUSEMOVE, extra);
             assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
             assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
+        }
+        let mut key = KBDLLHOOKSTRUCT { vkCode: 65, ..Default::default() };
+        for (extra, flags, expected) in [
+            (SKYFALL_MARKER, Default::default(), WAIT_TIMEOUT),
+            (0, LLKHF_INJECTED, WAIT_TIMEOUT),
+            (0, Default::default(), WAIT_OBJECT_0),
+        ] {
+            key.dwExtraInfo = extra;
+            key.flags = flags;
+            unsafe {
+                kb_proc(0, WPARAM(WM_KEYDOWN as usize), LPARAM(&key as *const _ as isize));
+                assert_eq!(WaitForSingleObject(event, 0), expected);
+            }
         }
         unsafe { CloseHandle(event).unwrap() };
     }
