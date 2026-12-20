@@ -112,7 +112,11 @@ def test_first_run_key_only(desktop, monkeypatch, provider, default, credential)
     assert bar.drawer.isVisible()
     key = "fixture-only-not-a-real-key"
     saved = {}
-    monkeypatch.setattr(window, "vault", saved.__setitem__)
+    monkeypatch.setattr(
+        window,
+        "vault",
+        lambda name, value=None: saved.__setitem__(name, value) if value is not None else saved[name],
+    )
     masked = []
 
     def enter_key():
@@ -310,7 +314,7 @@ def test_shortcut_toggle_and_registration_failure(desktop, monkeypatch):
     user = Mock()
     monkeypatch.setattr(window.ctypes.windll, "user32", user)
     bar.register_shortcut(1)
-    assert bar.hotkey == "Ctrl+Alt+S"
+    assert bar.hotkey == "Ctrl+Shift+Space"
     message = window.MSG(message=0x0312, wParam=window.HOTKEY_ID)
     for compact in (True, False):
         assert bar.nativeEvent(b"windows_generic_MSG", ctypes.addressof(message)) == (True, 0)
@@ -437,87 +441,121 @@ def test_intro_navigation_and_error_recovery(desktop):
     assert second.welcome.isVisible()
 
 
-def test_nvidia_catalog_does_not_grant_access(desktop, monkeypatch):
-    from skyfall.runtime import nvidia
-
-    launch, _, _ = desktop
-    bar = launch()
-    click(bar.access)
-    bar.vendor.setCurrentIndex(bar.vendor.findData("NVIDIA"))
-    assert bar.review_each.isChecked() and bar.model.text() == nvidia.SUGGESTED
-    monkeypatch.setattr(window.QMessageBox, "question", lambda *args: window.QMessageBox.Yes)
-    monkeypatch.setattr(window, "vault", Mock(side_effect=AssertionError("No key needed to list")))
-    monkeypatch.setattr(nvidia, "models", lambda: [nvidia.ULTRA, nvidia.SUGGESTED])
-    click(bar.catalog_btn)
-    for _ in range(200):
-        if not bar.testing_model:
-            break
-        QTest.qWait(10)
-    assert "Ultra" in bar.choices.itemText(0)
-    QTest.keyClick(bar.choices, Qt.Key_Down)
-    assert bar.model.text() == nvidia.ULTRA and bar.controls_only.isChecked()
-    assert bar.configured_planner() is None
-    assert not bar.cloud.isChecked()
-
-
-def test_google_checks_are_separate_from_consent(desktop, monkeypatch):
-    from skyfall.runtime import gemini
+def test_credential_status_and_detect_never_leak_or_grant_access(desktop, monkeypatch):
+    from skyfall.desktop import setup
 
     launch, _, helper = desktop
+    secret = "AIzaSyFixtureSecretNeverShow1234567890"
+    nv_wrong = "nvapi-fixture-wrong-prefix-never-show"
+    assert setup.credential_status("Gemini", "model/Gemini", "GEMINI_API_KEY", lambda _: "bad", session_key=True) == "session"
+    assert setup.credential_status("Gemini", "model/Gemini", "GEMINI_API_KEY", lambda _: secret) == "ready_saved"
+    assert setup.credential_status("Gemini", "model/Gemini", "GEMINI_API_KEY", lambda _: nv_wrong) == "mismatch"
+    assert setup.credential_status("Gemini", "model/Gemini", "GEMINI_API_KEY", lambda _: "has spaces") == "invalid"
+    assert setup.credential_status("Gemini", "model/Gemini", "GEMINI_API_KEY", lambda _: "") == "missing"
+    monkeypatch.setenv("GEMINI_API_KEY", secret)
+    not_found = window.pywintypes.error(1168, "CredRead", "not found")
+    assert setup.credential_status("Gemini", "model/Gemini", "GEMINI_API_KEY", Mock(side_effect=not_found)) == "ready_env"
+    assert setup.credential_status("Gemini", "model/Gemini", "GEMINI_API_KEY", Mock(side_effect=OSError("locked"))) == "unavailable"
+
+    monkeypatch.setattr(window, "vault", Mock(return_value=nv_wrong))
+    monkeypatch.setenv("NVIDIA_API_KEY", nv_wrong)
+    bar = launch()
+    bar.saved_keys.clear()
+    bar.detect_credentials()
+    assert bar.key_states["Gemini"] == "mismatch"
+    assert not bar.saved_keys
+    assert not bar.cloud.isChecked() and bar.configured_planner() is None
+    click(bar.access)
+    bar.vendor.setCurrentIndex(bar.vendor.findData("Gemini"))
+    assert "Wrong key" in bar.key_btn.text()
+    assert bar.remove_key_btn.isVisible()
+    for text in (bar.provider_hint.text(), bar.key_btn.text(), bar.status.text(), bar.sidebar.view.toPlainText()):
+        assert nv_wrong not in text and secret not in text
+    helper.ask.assert_not_called()
+
+
+def test_saved_keys_mismatch_and_env_mismatch_blocked(desktop, monkeypatch):
+    launch, _, helper = desktop
+    stored = {"model/Gemini": "nvapi-fixture-wrong"}
+    monkeypatch.setattr(window, "vault", lambda name, val=None: stored.__setitem__(name, val) if val is not None else stored[name])
     bar = launch()
     click(bar.access)
     bar.vendor.setCurrentIndex(bar.vendor.findData("Gemini"))
-    assert bar.review_each.isChecked()
-    monkeypatch.setattr(window, "vault", Mock(return_value="fixture"))
-    monkeypatch.setattr(window.QMessageBox, "question", lambda *args: window.QMessageBox.No)
-    listing = Mock(return_value=["gemini-test"])
-    probe = Mock(return_value="Gemini verified · Test")
-    monkeypatch.setattr(gemini, "models", listing)
-    monkeypatch.setattr(gemini, "probe", probe)
-    click(bar.catalog_btn)
-    listing.assert_not_called()
-    monkeypatch.setattr(window.QMessageBox, "question", lambda *args: window.QMessageBox.Yes)
-    click(bar.catalog_btn)
-    for _ in range(100):
-        if bar.choices.isVisible():
-            break
-        QTest.qWait(10)
-    assert bar.choices.isVisible()
-    QTest.keyClick(bar.choices, Qt.Key_Down)
-    assert bar.model.text() == "gemini-test"
-    click(bar.probe_btn)
-    for _ in range(100):
-        if not bar.testing_model:
-            break
-        QTest.qWait(10)
-    probe.assert_called_once_with("fixture", "gemini-test")
-    assert "Gemini verified" in bar.status.text()
-    assert not bar.cloud.isChecked() and not bar.configured_planner()
-    helper.ask.assert_not_called()
-
-
-def test_nvidia_test_explains_connection_failure_and_can_retry(desktop, monkeypatch):
-    from skyfall.runtime import nvidia
-
-    launch, _, helper = desktop
-    bar = launch()
-    click(bar.access)
-    bar.vendor.setCurrentIndex(bar.vendor.findData("NVIDIA"))
-    monkeypatch.setattr(window, "vault", Mock(return_value="fixture"))
-    monkeypatch.setattr(window.QMessageBox, "question", lambda *args: window.QMessageBox.Yes)
-    probe = Mock(side_effect=[RuntimeError("Could not reach NVIDIA. Check the service and connection."),
-                              "NVIDIA verified · Sample tool call passed."])
-    monkeypatch.setattr(nvidia, "probe", probe)
-    for expected in ("Could not reach NVIDIA", "NVIDIA verified"):
-        click(bar.probe_btn)
-        for _ in range(100):
-            if not bar.testing_model:
-                break
-            QTest.qWait(10)
-        assert expected in bar.status.text()
-    assert probe.call_count == 2
+    click(bar.cloud)
+    click(bar.done_btn)
     assert not bar.cloud.isChecked()
+    assert "model/Gemini" not in bar.saved_keys
+    assert bar.key_states["Gemini"] == "mismatch"
+    assert bar.remove_key_btn.isVisible()
+    assert "another service" in bar.status.text()
+
+    stored["model/Gemini"] = "fixture-valid-gemini-key"
+    click(bar.cloud)
+    click(bar.done_btn)
+    assert "model/Gemini" in bar.saved_keys
+    assert bar.configured_planner().provider == "Gemini"
+
+    bar.close()
+    monkeypatch.setattr(window, "vault", Mock(side_effect=window.pywintypes.error(1168, "CredRead", "not found")))
+    monkeypatch.setenv("GEMINI_API_KEY", "nvapi-fixture-env-wrong")
+    second = launch()
+    click(second.access)
+    second.vendor.setCurrentIndex(second.vendor.findData("Gemini"))
+    click(second.cloud)
+    assert not second.cloud.isChecked()
+    assert "another service" in second.status.text()
+    second.cloud.setChecked(True)
+    second.complete_setup()
+    assert not second.cloud.isChecked()
+    assert second.configured_planner() is None
     helper.ask.assert_not_called()
+
+
+def test_minimal_two_band_idle_and_collapsed_advanced(desktop):
+    launch, _, _ = desktop
+    bar = launch()
+    click(bar.welcome.findChild(QPushButton, "close"))
+    bar.finish("Listening locally. Say Skyfall help.")
+    settle()
+    assert not bar.status_row.isVisible()
+    assert not bar.review_each.isChecked()
+    assert bar.badge._state == "idle"
+    bar.voice.speech.level = 65
+    bar.sync_controls()
+    assert bar.badge._state == "listening"
+    assert bar.meter.value() == 65
+    bar.voice.paused = True
+    bar.sync_controls()
+    assert bar.badge._state == "paused"
+    bar.voice.paused = False
+    bar.status.setText("Check failed", error=True)
+    settle()
+    assert bar.status_row.isVisible()
+    bar.sync_controls()
+    assert bar.badge._state == "error"
+    bar.status.setText("Listening locally. Say Skyfall help.")
+    settle()
+    assert not bar.status_row.isVisible()
+    bar.guide.mark([0, 0], [30, 30, 120, 50], "invoke")
+    settle()
+    assert bar.status_row.isVisible()
+    bar.clear_btn.click()
+    settle()
+    assert not bar.status_row.isVisible()
+
+    click(bar.access)
+    assert not bar.advanced_box.isVisible()
+    assert not bar.review_each.isChecked()
+    assert not hasattr(bar, "catalog_btn")
+    assert not hasattr(bar, "probe_btn")
+    assert not hasattr(bar, "mic_test")
+    click(bar.advanced)
+    assert bar.advanced_box.isVisible()
+
+    bar.collapse()
+    settle()
+    assert bar.compact.orb.isVisible()
+    assert bar.width() < 300
 
 
 @pytest.mark.parametrize("choice", ["reject", "mask", "revoke"])
@@ -529,6 +567,7 @@ def test_review_before_send(desktop, monkeypatch, choice):
     launch, _, helper = desktop
     bar = launch()
     bar.vendor.setCurrentIndex(bar.vendor.findData("Gemini"))
+    bar.review_each.setChecked(True)
     bar.cloud.setChecked(True)
     image = io.BytesIO()
     Image.new("RGB", (400, 200), "white").save(image, "JPEG")
@@ -583,33 +622,13 @@ def test_review_before_send(desktop, monkeypatch, choice):
     assert "Test preview" not in json.dumps(bar.history.entries)
 
 
-def test_voice_diagnostic_never_runs_commands(desktop):
-    launch, _, helper = desktop
-    bar = launch()
-    bar.voice.speech.device_name = "Test input"
-    click(bar.more_btn)
-    click(bar.voice_btn)
-    click(bar.mic_test)
-    assert not bar.mic_test.isEnabled() and "Say" in bar.mic_info.text()
-    with pytest.raises(ValueError, match="microphone test"):
-        bar.start("run")
-    callback = bar.voice.speech.test_microphone.call_args.args[0]
-    callback("Passed · Heard Skyfall help.")
-    settle()
-    assert bar.mic_test.isEnabled() and "Test input" in bar.mic_info.text()
-    assert "Passed" in bar.mic_info.text()
-    assert not bar.cloud.isChecked()
-    helper.ask.assert_not_called()
-
-
 def test_practice_lifecycle(desktop, monkeypatch, tmp_path):
     from skyfall.desktop.practice import GREETING
 
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     launch, _, helper = desktop
     bar = launch()
-    click(bar.more_btn)
-    click(bar.practice_btn)
+    bar.open_practice()
     p = bar.practice
     t = p.target
     click(p.preview_btn)
@@ -794,6 +813,7 @@ def test_destination_is_readable(desktop, monkeypatch, size):
         assert not bar.cloud.isChecked()
         click(bar.cloud)
         assert bar.cloud.isChecked()
+    click(bar.advanced)
     click(bar.controls_only)
     assert not bar.cloud.isChecked() and "no images" in bar.destination.text()
 

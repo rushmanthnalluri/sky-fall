@@ -2,8 +2,8 @@
 
 from functools import lru_cache
 
-from PySide6.QtCore import QByteArray, QSize, Qt, Signal
-from PySide6.QtGui import QIcon, QPainter, QPixmap
+from PySide6.QtCore import QByteArray, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QFrame, QLabel, QPushButton, QTextEdit
 
@@ -28,32 +28,65 @@ PATHS = {
 }
 
 
+_DOT_COLORS = {
+    "ready": "#34d399",
+    "warning": "#ffb05c",
+    "mismatch": "#ffb05c",
+    "invalid": "#ffb05c",
+    "missing": "#6e6e7a",
+    "local": "#ff9a45",
+}
+
+
 @lru_cache
-def icon(name):
-    color = "#1a0d00" if name == "send" else ("#141416" if name == "stop" else "#e8e8ed")
-    fill = color if name == "stop" else "none"
+def icon(name, color=None):
+    stroke_color = (
+        color if color is not None else ("#1a0d00" if name == "send" else ("#141416" if name == "stop" else "#e8e8ed"))
+    )
+    fill = stroke_color if name == "stop" else "none"
     stroke = "2.2" if name in ("send", "back", "close", "collapse") else "1.9"
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
-        f'<path d="{PATHS[name]}" fill="{fill}" stroke="{color}" stroke-width="{stroke}" '
+        f'<path d="{PATHS[name]}" fill="{fill}" stroke="{stroke_color}" stroke-width="{stroke}" '
         'stroke-linejoin="round" stroke-linecap="round"/></svg>'
     )
     image = QPixmap(72, 72)
     image.fill(Qt.transparent)
     painter = QPainter(image)
+    painter.setRenderHint(QPainter.Antialiasing, True)
     QSvgRenderer(QByteArray(svg.encode())).render(painter)
     painter.end()
     return QIcon(image)
 
 
-def action(name, label, slot):
+@lru_cache
+def status_dot(state):
+    hex_color = _DOT_COLORS.get(state, _DOT_COLORS["missing"])
+    image = QPixmap(20, 20)
+    image.fill(Qt.transparent)
+    image.setDevicePixelRatio(2.0)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setPen(Qt.NoPen)
+    halo = QColor(hex_color)
+    halo.setAlpha(64)
+    painter.setBrush(halo)
+    painter.drawEllipse(QRectF(0.75, 0.75, 8.5, 8.5))
+    painter.setBrush(QColor(hex_color))
+    painter.drawEllipse(QRectF(2.0, 2.0, 6.0, 6.0))
+    painter.end()
+    return QIcon(image)
+
+
+def action(name, label, slot, size=30, icon_size=16):
     button = QPushButton()
     button.setObjectName(name)
     button.setAccessibleName(label)
     button.setToolTip(label)
-    button.setFixedSize(30, 30)
-    button.setIconSize(QSize(18, 18))
+    button.setFixedSize(size, size)
+    button.setIconSize(QSize(icon_size, icon_size))
     button.setIcon(icon(name))
+    button.setCursor(Qt.PointingHandCursor)
     button.clicked.connect(slot)
     return button
 
@@ -93,15 +126,19 @@ class Status(QLabel):
 
     def __init__(self):
         super().__init__()
+        self.is_warning = False
         self.setTextFormat(Qt.PlainText)
         self.setWordWrap(True)
         self.setText("Starting offline speech…")
 
     def setText(self, text, *, error=False):
-        warning = error or text.startswith(("Speech unavailable", "Stopped ·", "Paused ·", "Mouse takeover"))
-        self.setObjectName("warning" if warning else "status")
-        self.style().unpolish(self)
-        self.style().polish(self)
+        warning = bool(error or text.startswith(("Speech unavailable", "Stopped ·", "Paused ·", "Mouse takeover")))
+        self.is_warning = warning
+        target = "warning" if warning else "status"
+        if self.objectName() != target:
+            self.setObjectName(target)
+            self.style().unpolish(self)
+            self.style().polish(self)
         super().setText(text)
         self.changed.emit(text)
 

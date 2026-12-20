@@ -7,7 +7,15 @@ from PySide6.QtGui import QColor, QFont, QTextBlockFormat, QTextCharFormat, QTex
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QTextEdit, QVBoxLayout
 
 from .chrome import action
+from .orb import OrbWidget
 from .overlay import exclude_from_capture
+
+
+def _divider():
+    line = QFrame()
+    line.setObjectName("divider")
+    line.setFixedHeight(1)
+    return line
 
 
 class Sidebar(QFrame):
@@ -19,7 +27,7 @@ class Sidebar(QFrame):
         self.setWindowTitle("Skyfall conversation")
         self.entries = deque(maxlen=64)
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setContentsMargins(6, 6, 6, 6)
         panel = QFrame()
         panel.setObjectName("panel")
         outer.addWidget(panel)
@@ -27,6 +35,9 @@ class Sidebar(QFrame):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
         header = QHBoxLayout()
+        header.setSpacing(8)
+        self.badge = OrbWidget(size=20, core_ratio=0.72, interactive=False)
+        header.addWidget(self.badge)
         title = QLabel("Conversation")
         title.setObjectName("heading")
         header.addWidget(title, 1)
@@ -37,6 +48,7 @@ class Sidebar(QFrame):
         self.dismiss = action("close", "Hide conversation", self.hide)
         header.addWidget(self.dismiss)
         layout.addLayout(header)
+        layout.addWidget(_divider())
         self.view = QTextEdit()
         self.view.setReadOnly(True)
         self.view.setUndoRedoEnabled(False)
@@ -49,14 +61,15 @@ class Sidebar(QFrame):
         self.stop_btn.setObjectName("stop")
         self.stop_btn.clicked.connect(bar.stop)
         layout.addWidget(self.stop_btn)
-        footer = QLabel("This session only  ·  Cleared on exit")
+        layout.addWidget(_divider())
+        footer = QLabel("Session only · Cleared on exit")
         footer.setObjectName("muted")
         layout.addWidget(footer)
 
     def open(self):
         area = self.parentWidget().screen().availableGeometry().adjusted(12, 12, -12, -12)
-        width = min(340, area.width())
-        height = min(580, area.height())
+        width = min(368, area.width())
+        height = min(620, area.height())
         y = area.top()
         bar = self.parentWidget().geometry()
         if bar.right() >= area.right() - width and bar.bottom() + 200 < area.bottom():
@@ -101,20 +114,61 @@ class Sidebar(QFrame):
         self.view.clear()
         cursor = QTextCursor(self.view.document())
         for i, (speaker, body) in enumerate(self.entries):
-            block = QTextBlockFormat()
-            block.setTopMargin(16 if i else 0)
+            head_fmt = QTextBlockFormat()
+            body_fmt = QTextBlockFormat()
+            head_char = QTextCharFormat()
+            body_char = QTextCharFormat()
+            if speaker == "You":
+                head_fmt.setTopMargin(14 if i else 0)
+                head_fmt.setBottomMargin(2)
+                head_fmt.setLeftMargin(44)
+                head_fmt.setRightMargin(4)
+                head_fmt.setAlignment(Qt.AlignRight)
+                head_char.setForeground(QColor("#a8a8b6"))
+                head_char.setFontWeight(QFont.DemiBold)
+                head_char.setFontPointSize(8.25)
+
+                body_fmt.setTopMargin(2)
+                body_fmt.setBottomMargin(4)
+                body_fmt.setLeftMargin(44)
+                body_fmt.setRightMargin(4)
+                body_fmt.setAlignment(Qt.AlignRight)
+                body_char.setForeground(QColor("#f5f5f8"))
+                body_char.setFontPointSize(9.5)
+            elif speaker in ("Skyfall", "Model reply"):
+                head_fmt.setTopMargin(14 if i else 0)
+                head_fmt.setBottomMargin(2)
+                head_fmt.setAlignment(Qt.AlignLeft)
+                head_char.setForeground(QColor("#ff9f4e"))
+                head_char.setFontWeight(QFont.DemiBold)
+                head_char.setFontPointSize(8.5)
+
+                body_fmt.setTopMargin(2)
+                body_fmt.setBottomMargin(2)
+                body_fmt.setRightMargin(8)
+                body_fmt.setAlignment(Qt.AlignLeft)
+                body_char.setForeground(QColor("#f5f5f8"))
+                body_char.setFontPointSize(9.75)
+            else:
+                head_fmt.setTopMargin(10 if i else 0)
+                head_fmt.setBottomMargin(1)
+                head_fmt.setAlignment(Qt.AlignLeft)
+                head_char.setForeground(QColor("#8e8e9c"))
+                head_char.setFontWeight(QFont.DemiBold)
+                head_char.setFontPointSize(8.0)
+
+                body_fmt.setTopMargin(1)
+                body_fmt.setBottomMargin(2)
+                body_fmt.setAlignment(Qt.AlignLeft)
+                body_char.setForeground(QColor("#8e8e9c"))
+                body_char.setFontPointSize(8.5)
+
             if i:
-                cursor.insertBlock(block)
-            heading = QTextCharFormat()
-            heading.setForeground(QColor("#ff9645" if speaker in ("Skyfall", "Model reply") else "#9f9fa9"))
-            heading.setFontWeight(QFont.DemiBold)
-            heading.setFontPointSize(8.5)
-            cursor.insertText(speaker, heading)
-            block.setTopMargin(3)
-            cursor.insertBlock(block)
-            message = QTextCharFormat()
-            message.setForeground(QColor("#9f9fa9" if speaker == "Progress" else "#f3f3f6"))
-            message.setFontPointSize(9.25 if speaker == "Progress" else 10.5)
-            cursor.insertText(body, message)
+                cursor.insertBlock(head_fmt)
+            else:
+                cursor.setBlockFormat(head_fmt)
+            cursor.insertText(speaker, head_char)
+            cursor.insertBlock(body_fmt)
+            cursor.insertText(body, body_char)
         scroll.setValue(scroll.maximum() if follow else previous)
 

@@ -64,15 +64,23 @@ class Control(QObject):
             Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
         )
         panel.setAttribute(Qt.WA_ShowWithoutActivating)
+        panel.setAttribute(Qt.WA_TranslucentBackground)
         panel.setFixedWidth(480)
         sheet = self.bar.styleSheet() if hasattr(self.bar, "styleSheet") and self.bar.styleSheet() else ""
         if sheet:
             panel.setStyleSheet(sheet)
         else:
             panel.setStyleSheet(
-                "QFrame#panel{background:#fafbfd;border:1px solid #cdd7e8;border-radius:18px;color:#1b1c20}"
-                "QLabel#heading{font-weight:600;font-size:10.5pt}QPushButton#primary{background:#1858bc;color:white;border-radius:12px;padding:6px 14px}"
-                "QPushButton#stop{background:#b33536;color:white;border-radius:12px;padding:6px 14px}"
+                "QFrame#panel{background:rgba(20,20,23,246);border:1px solid rgba(255,255,255,0.11);"
+                "border-radius:20px;color:#f4f4f7}"
+                "QLabel#heading{font-weight:600;font-size:10.5pt;color:#f5f5f8}"
+                "QLabel{color:#f4f4f7;background:transparent}"
+                "QPushButton#primary{background:#ff7e1f;color:#1a0d00;font-weight:600;"
+                "border:1px solid transparent;border-radius:12px;padding:6px 14px}"
+                "QPushButton#primary:hover{background:#ff984a}"
+                "QPushButton#stop{background:rgba(200,56,28,0.20);border:1px solid rgba(235,88,52,0.42);"
+                "color:#ffbaaa;font-weight:600;border-radius:12px;padding:6px 14px}"
+                "QPushButton#stop:hover{background:#b8381d;color:white;border-color:#b8381d}"
             )
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(16, 14, 16, 14)

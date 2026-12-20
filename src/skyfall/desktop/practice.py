@@ -63,6 +63,25 @@ class Target(QWidget):
         super().__init__(owner, Qt.Window)
         self.setWindowTitle("Skyfall · Practice window")
         self.setObjectName("practice")
+        self.setStyleSheet(
+            """
+            QWidget#practice {background:#141417;color:#f4f4f7;font-family:"Segoe UI";font-size:9.5pt}
+            QLabel {background:transparent;color:#f4f4f7}
+            QLabel#heading {font-size:10.75pt;font-weight:600;color:#f5f5f8}
+            QLineEdit {
+                background:#1e1e24;color:#f7f7fa;border:1px solid rgba(255,255,255,0.12);
+                border-radius:10px;padding:6px 10px;selection-background-color:#9e4312;
+                selection-color:white
+            }
+            QLineEdit:focus {border:1px solid #ff9138}
+            QPushButton {
+                background:#25252b;color:#d6d6df;border:1px solid rgba(255,255,255,0.10);
+                border-radius:10px;padding:7px 14px;font-weight:500
+            }
+            QPushButton:hover {background:#303038;color:#f4f4f7;border-color:rgba(255,255,255,0.18)}
+            QPushButton:focus {border:1px solid #ff9138}
+            """
+        )
         form = QVBoxLayout(self)
         form.addWidget(label("Practice field", "heading"))
         self.field = QLineEdit()
@@ -98,9 +117,14 @@ class Practice(QWidget):
         self.setStyleSheet(
             bar.styleSheet()
             + """
-            QWidget#practice, QTabWidget::pane, QPlainTextEdit {background:#141417;border:none}
-            QTabBar::tab {background:#1d1d22;padding:9px 13px;border-bottom:2px solid #1d1d22}
-            QTabBar::tab:selected {color:#ffad6b;border-bottom-color:#ff7e1f}
+            QWidget#practice, QPlainTextEdit {background:#141417;border:none}
+            QTabWidget::pane {background:#141417;border:none;border-top:1px solid rgba(255,255,255,0.10)}
+            QTabBar::tab {
+                background:transparent;color:#9a9aa6;padding:9px 14px;
+                border:none;border-bottom:2px solid transparent
+            }
+            QTabBar::tab:hover {color:#ececf2}
+            QTabBar::tab:selected {color:#ffb370;border-bottom:2px solid #ff7e1f}
             QPlainTextEdit {padding:8px;background:#1c1c21;border-radius:10px}
         """
         )

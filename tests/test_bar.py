@@ -68,7 +68,7 @@ def test_run_to_orb_and_replan(monkeypatch, source):
             win32event.SetEvent(movement)
             bar.sync_controls()
             assert bar.voice.paused and bar.engine.paused.is_set()
-            assert "Mouse takeover" in bar.status.text()
+            assert "you took control" in bar.status.text()
             assert bar.compact.isVisible()
         bar.compact.orb.click()
         assert bar.engine.paused.is_set()
@@ -165,8 +165,7 @@ def test_bar_startup_and_controls(monkeypatch):
         bar.goal.returnPressed.emit()
         assert "Describe" in bar.status.text()
         bar.goal.setText("list windows")
-        bar.more_btn.click()
-        bar.local_btn.click()
+        bar.use_prompt("local")
         bar.run_btn.click()
         assert bar.status.text() == "No windows"
         assert not bar.cloud.isChecked()

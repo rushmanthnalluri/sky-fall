@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pywintypes
 from PySide6.QtCore import QEvent, QSettings, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -24,7 +23,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QMessageBox,
-    QProgressBar,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -43,17 +41,31 @@ from skyfall.workflows.steps import record
 
 from .annotations import Annotations
 from .catalog import discover, launch
-from .chrome import Disclosure, Status, action, icon
+from .chrome import Disclosure, Status, action, icon, status_dot
 from .compact import Compact
+from .orb import LevelMeter, OrbWidget, render_orb_icon
 from .overlay import AssistantCursor, Guide, exclude_from_capture
-from .setup import PRESETS, key_mismatch, local_models
+from .setup import ENV_VARS, PRESETS, SHORT_NAMES, check_key, credential_status, key_mismatch, local_models
 from .sidebar import Sidebar
 from .store import delete as vault_delete
 from .store import directory, load, save, vault
 
 ASSETS = Path(__file__).resolve().parent
 HOTKEY_ID = 0x5346
-SHORTCUTS = {"Off": None, "Ctrl+Alt+S": (3, 0x53), "Ctrl+Alt+Space": (3, 0x20), "Alt+Shift+S": (5, 0x53)}
+SHORTCUTS = {
+    "Off": None,
+    "Ctrl+Shift+Space": (6, 0x20),
+    "Ctrl+Alt+S": (3, 0x53),
+    "Ctrl+Alt+Space": (3, 0x20),
+    "Alt+Shift+S": (5, 0x53),
+}
+QUIET_STATUSES = (
+    "",
+    "Starting offline speech…",
+    "Listening locally. Say Skyfall help.",
+    "Push-to-Talk ready · Hold Ctrl+Space or Talk",
+    "Microphone muted · Click the microphone to resume",
+)
 
 
 def _stylesheet():
@@ -70,8 +82,6 @@ class Bar(QWidget):
     overlay_request = Signal(object, object)
     indicated = Signal(object, object, int, object)
     inventory = Signal(int, object)
-    checked_model = Signal(int, object, str)
-    mic_test_result = Signal(str)
     review_request = Signal(object)
     recorded = Signal(object)
     consent = Signal(str, object)
@@ -81,10 +91,8 @@ class Bar(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setObjectName("root")
-        self.setWindowTitle("Skyfall   /   Windows")
-        orb_file = ASSETS / "orb.svg"
-        if orb_file.is_file():
-            self.setWindowIcon(QIcon(str(orb_file)))
+        self.setWindowTitle("Skyfall")
+        self.setWindowIcon(render_orb_icon())
         self.task_mode = None
         self.setStyleSheet(_stylesheet())
         self.sidebar = Sidebar(self)
@@ -113,7 +121,6 @@ class Bar(QWidget):
         self.review_panel = None
         self.review_request.connect(self.show_review)
         self.session_key = None
-        self.testing_model = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(6, 6, 6, 6)
@@ -144,84 +151,102 @@ class Bar(QWidget):
             b.clicked.connect(lambda: self.safe(fn))
             return b
 
-        self.shell.setFixedWidth(456)
+        self.shell.setFixedWidth(480)
         header = QHBoxLayout()
         header.setSpacing(6)
-        self.badge = QLabel()
-        self.badge.setPixmap(self.windowIcon().pixmap(28, 28))
+        self.badge = OrbWidget(size=26, core_ratio=0.72, interactive=False)
         self.back_btn = action("back", "Back to Skyfall", self.home)
         self.back_btn.hide()
         self.title = QLabel("Skyfall")
         self.title.setObjectName("brand")
+        self.target_badge = QPushButton()
+        self.target_badge.setObjectName("target")
+        self.target_badge.clicked.connect(lambda: self.open_page(1))
         self.access = QPushButton()
         self.access.setObjectName("connect")
         self.access.clicked.connect(self.settings)
         self.side_btn = action("sidebar", "Conversation and task history", self.sidebar.toggle)
-        self.more_btn = action("more", "Tools, help and settings", self.toggle_drawer)
+        self.more_btn = action("more", "Tools and settings", self.toggle_drawer)
         self.minimize = action("collapse", "Minimize to orb", self.collapse)
-        for item in (self.badge, self.back_btn, self.title):
+        for item in (self.badge, self.back_btn, self.title, self.target_badge):
             header.addWidget(item)
         header.addStretch()
         for item in (self.access, self.side_btn, self.more_btn, self.minimize):
             header.addWidget(item)
         layout.addLayout(header)
 
-        self.target_badge = QPushButton()
-        self.target_badge.setObjectName("target")
-        self.target_badge.clicked.connect(lambda: self.open_page(1))
         self.goal = QLineEdit()
         self.goal.setPlaceholderText("How can I help?")
         self.goal.setObjectName("goal")
         self.goal.setAccessibleName("Task or local command")
         self.goal.returnPressed.connect(self.submit)
         self.goal.textEdited.connect(self.edit_update)
-        self.mic_btn = action("mic", "Mute microphone", self.toggle_mute)
-        self.run_btn = action("send", "Run", self.submit)
-        self.run_btn.setFixedSize(32, 32)
-        self.composer = composer = QFrame()
-        composer.setObjectName("composer")
-        composer.setFixedHeight(44)
-        field = QHBoxLayout(composer)
-        field.setContentsMargins(10, 4, 6, 4)
-        field.setSpacing(4)
-        field.addWidget(self.goal, 1)
-        field.addWidget(self.mic_btn)
-        field.addWidget(self.run_btn)
-        layout.addWidget(composer)
-        self.meter = QProgressBar()
+        self.goal.installEventFilter(self)
+        self.meter = LevelMeter()
         self.meter.setObjectName("meter")
         self.meter.setAccessibleName("Microphone input level")
-        self.meter.setTextVisible(False)
-        self.meter.setFixedSize(36, 4)
-        self.talk_btn = QPushButton("Hold to talk")
+        self.talk_btn = QPushButton("Talk")
         self.talk_btn.setObjectName("talk")
-        self.talk_btn.setToolTip("Hold, say “help” without the wake word, then release")
+        self.talk_btn.setAccessibleName("Hold to talk")
+        self.talk_btn.setFixedHeight(28)
+        self.talk_btn.setToolTip("Hold to talk · Say “help” without the wake word, then release")
         self.talk_btn.pressed.connect(self.hold_voice)
         self.talk_btn.released.connect(lambda: self.voice.speech.set_ptt(False))
         self.talk_btn.installEventFilter(self)
+        self.mic_btn = action("mic", "Mute microphone", self.toggle_mute, size=28, icon_size=16)
+        self.run_btn = action("send", "Run", self.submit, size=34, icon_size=16)
+        self.composer = composer = QFrame()
+        composer.setObjectName("composer")
+        composer.setProperty("focused", "false")
+        composer.setFixedHeight(48)
+        field = QHBoxLayout(composer)
+        field.setContentsMargins(12, 4, 7, 4)
+        field.setSpacing(6)
+        field.addWidget(self.goal, 1)
+        field.addWidget(self.meter)
+        field.addWidget(self.talk_btn)
+        field.addWidget(self.mic_btn)
+        field.addWidget(self.run_btn)
+        layout.addWidget(composer)
 
-        def option(label, symbol, fn):
+        def option(label, symbol, fn, name="option"):
             choice = QPushButton(label)
-            choice.setObjectName("option")
+            choice.setObjectName(name)
             choice.setIcon(icon(symbol))
             choice.clicked.connect(fn)
             return choice
 
+        def section_label(text):
+            item = QLabel(text)
+            item.setObjectName("sectionLabel")
+            return item
+
+        def divider():
+            line = QFrame()
+            line.setObjectName("divider")
+            line.setFrameShape(QFrame.NoFrame)
+            return line
+
         self.tools = QFrame()
+        self.tools.setObjectName("toolsCard")
         menu = QVBoxLayout(self.tools)
-        menu.setContentsMargins(0, 0, 0, 0)
+        menu.setContentsMargins(6, 6, 6, 6)
         menu.setSpacing(2)
-        self.local_btn = option("Run a command offline", "terminal", lambda: self.use_prompt("local"))
         self.guide_btn = option("Show me where to click", "guide", lambda: self.use_prompt("guide"))
         self.ink_btn = option("Draw or add a note", "ink", lambda: self.open_page(3))
-        self.voice_btn = option("Microphone and preferences", "settings", lambda: self.open_page(2))
-        self.help_btn = option("Help and examples", "help", self.show_help)
-        self.apps_btn = option("Choose an app to work in", "apps", lambda: self.open_page(1))
-        self.steps_btn = option("Record or replay steps", "steps", lambda: self.open_page(4))
-        self.practice_btn = option("Practice and view run history", "steps", lambda: self.safe(self.open_practice))
-        for item in (self.practice_btn, self.local_btn, self.guide_btn, self.ink_btn, self.apps_btn, self.voice_btn,
-                     self.steps_btn, self.help_btn, option("Quit Skyfall", "close", self.close)):
+        self.apps_btn = option("Choose an app", "apps", lambda: self.open_page(1))
+        self.steps_btn = option("Saved steps", "steps", lambda: self.open_page(4))
+        self.voice_btn = option("Preferences", "settings", lambda: self.open_page(2))
+        self.help_btn = option("Help", "help", self.show_help)
+        menu.addWidget(section_label("ACTIONS"))
+        for item in (self.guide_btn, self.ink_btn):
             menu.addWidget(item)
+        menu.addWidget(divider())
+        menu.addWidget(section_label("WORKSPACE"))
+        for item in (self.apps_btn, self.steps_btn, self.voice_btn, self.help_btn):
+            menu.addWidget(item)
+        menu.addWidget(divider())
+        menu.addWidget(option("Quit Skyfall", "close", self.close, "dangerOption"))
         layout.addWidget(self.tools)
         self.tools.hide()
         self.prompt_mode = "run"
@@ -238,15 +263,15 @@ class Bar(QWidget):
         self.clear_btn.setObjectName("link")
         self.clear_btn.clicked.connect(lambda: self.annotations.clear_screen(self.screen()))
         self.clear_btn.hide()
-        self.annotations.changed.connect(self.clear_btn.setVisible)
-        self.draw_btn = button("Draw", self.draw, "link")
-        self.note_btn = button("Pin note", self.note, "link")
+        self.annotations.changed.connect(self._on_annotations_changed)
+        self.draw_btn = button("Draw", self.draw, "chip")
+        self.note_btn = button("Pin note", self.note, "chip")
         self.note_btn.setToolTip("Use the text field as a note, then click where to place it")
-        self.erase_btn = button("Eraser", lambda: self.place_annotation("", "erase"), "link")
-        self.select_btn = button("Select", lambda: self.place_annotation("", "select"), "link")
+        self.erase_btn = button("Eraser", lambda: self.place_annotation("", "erase"), "chip")
+        self.select_btn = button("Select", lambda: self.place_annotation("", "select"), "chip")
         self.select_btn.setToolTip("Drag to move · Click to edit a note or apply the current pen to a stroke")
-        self.group_btn = button("Group", lambda: self.place_annotation("", "group"), "link")
-        self.group_btn.setToolTip("Box marks, then drag inside to move or drag the blue corner to resize")
+        self.group_btn = button("Group", lambda: self.place_annotation("", "group"), "chip")
+        self.group_btn.setToolTip("Box marks, then drag inside to move or drag the orange corner to resize")
         self.erase_btn.setToolTip("Click to remove a mark or drag to erase using the width in Settings")
         self.cloud = QCheckBox()
         self.hosted_grant = None
@@ -256,19 +281,19 @@ class Bar(QWidget):
         self.cloud.toggled.connect(self.update_access)
         self.status = Status()
         self.status.changed.connect(self.sidebar.status)
+        self.status.changed.connect(lambda _: self._sync_status_row())
         self.stop_btn = button("Stop", self.stop, "stop")
         self.stop_btn.setToolTip("Stop task or cancel placement")
         self.stop_btn.hide()
-        row(layout, self.status, self.clear_btn, self.stop_btn).setStretch(0, 1)
-        self.voice_strip = QWidget()
-        strip = QHBoxLayout(self.voice_strip)
-        strip.setContentsMargins(0, 0, 0, 0)
-        strip.setSpacing(8)
-        strip.addWidget(self.talk_btn)
-        strip.addWidget(self.meter)
-        strip.addStretch(1)
-        strip.addWidget(self.target_badge)
-        layout.addWidget(self.voice_strip)
+        self.status_row = QWidget()
+        status_lay = QHBoxLayout(self.status_row)
+        status_lay.setContentsMargins(2, 0, 2, 0)
+        status_lay.setSpacing(6)
+        status_lay.addWidget(self.status, 1)
+        status_lay.addWidget(self.clear_btn)
+        status_lay.addWidget(self.stop_btn)
+        layout.addWidget(self.status_row)
+        self.status_row.hide()
         self.progress.connect(self.show_progress)
         self.annotations.error.connect(lambda text: self.status.setText(text, error=True))
 
@@ -276,28 +301,29 @@ class Bar(QWidget):
         self.welcome = QFrame()
         self.welcome.setObjectName("welcome")
         intro = QVBoxLayout(self.welcome)
-        intro.setContentsMargins(12, 10, 12, 10)
-        self.intro_title = QLabel("Ready to try it?")
+        intro.setContentsMargins(12, 9, 12, 9)
+        intro.setSpacing(6)
+        self.intro_title = QLabel("Quick start")
         self.intro_title.setObjectName("heading")
-        row(intro, self.intro_title).addWidget(action("close", "Dismiss introduction", self.dismiss_intro))
-        self.hint = QLabel("Hold to talk and say “help”, or say “Skyfall help” hands-free. Try Practice from the menu before connecting AI.")
+        row(intro, self.intro_title).addWidget(action("close", "Dismiss introduction", self.dismiss_intro, size=26, icon_size=14))
+        self.hint = QLabel("Add an API key once to work across any app, or try a command offline.")
         self.hint.setWordWrap(True)
+        self.hint.setObjectName("muted")
         intro.addWidget(self.hint)
         self.examples = QLabel(
             "Say “Skyfall” followed by a command\n"
             "• List windows, switch to Chrome, open Excel\n"
             "• Scroll down, click Draft, press control S\n"
             "• Draw, pin note Call back, clear screen\n"
-            "• Practice, model task summarize this window\n"
             "• List workflows, show conversation, hide conversation\n\n"
-            "Say “pause”, “resume” or “stop” during a task. "
-            "Hold to talk skips the wake word. Ctrl+Space works in Push-to-Talk mode. Choose Run a command offline to type commands."
+            "Say “pause”, “resume” or “stop” during a task. Hold Talk to skip the wake word."
         )
         self.examples.setWordWrap(True)
         self.examples.hide()
         intro.addWidget(self.examples)
-        self.try_local = button("List my open apps", lambda: self.voice.execute("list windows", 1, 0, typed=True), "chip")
-        row(intro, self.try_local).addStretch()
+        self.welcome_ai = button("Connect AI", self.settings, "chip")
+        self.try_local = button("List open apps", lambda: self.voice.execute("list windows", 1, 0, typed=True), "chip")
+        row(intro, self.welcome_ai, self.try_local).addStretch()
         layout.addWidget(self.welcome)
         self.welcome.setVisible(not self.preferences.value("introDismissed", False, type=bool))
 
@@ -362,18 +388,18 @@ class Bar(QWidget):
             widget.setObjectName(name)
             return widget
 
-        dlay.addWidget(label("Choose your AI service", "heading"))
+        dlay.addWidget(label("AI provider", "heading"))
         self.vendor = QComboBox()
-        for name, (title, model_title, _, _) in PRESETS.items():
-            self.vendor.addItem(f"{title}   ·   {model_title}", name)
-        for name in ("Ollama", "LM Studio", "Local compatible", HOSTED):
-            title = "Custom HTTPS service" if name == HOSTED else name + "   ·   On this PC"
+        for name, (title, _model_title, _, _) in PRESETS.items():
             self.vendor.addItem(title, name)
-        self.vendor.setAccessibleName("AI service and suggested model")
+        for name in ("Ollama", "LM Studio", "Local compatible", HOSTED):
+            title = "Custom HTTPS service" if name == HOSTED else name + " · Local"
+            self.vendor.addItem(title, name)
+        self.vendor.setAccessibleName("AI service")
         dlay.addWidget(self.vendor)
 
         self.model = QLineEdit()
-        self.model.setPlaceholderText("Model ID from the service")
+        self.model.setPlaceholderText("Model ID")
         self.model.setAccessibleName("Model ID")
         self.model.setMaxLength(256)
         self.key_btn = button("Add API key…", self.key, "key")
@@ -397,61 +423,73 @@ class Bar(QWidget):
         self.provider_hint = label("")
         dlay.addWidget(self.provider_hint)
         dlay.addWidget(self.endpoint)
-        row(dlay, self.port, self.find_models)
+        row(dlay, self.key_btn, self.remove_key_btn).setStretch(0, 1)
+        dlay.addWidget(self.find_models)
         dlay.addWidget(self.choices)
-        self.advanced = QPushButton("Choose a different model")
-        self.advanced.setObjectName("link")
-        self.advanced.setCheckable(True)
-        self.advanced.toggled.connect(self.toggle_custom_model)
-        row(dlay, self.key_btn, self.remove_key_btn, self.advanced)
+        self.model_row = self.model
         dlay.addWidget(self.model)
-        self.probe_btn = button("Test Gemini", lambda: self.test_provider(True))
-        self.catalog_btn = button("List Gemini models", lambda: self.test_provider(False))
-        self.checked_model.connect(self.provider_result)
-        row(dlay, self.catalog_btn, self.probe_btn)
 
         consent = QFrame()
         consent.setObjectName("welcome")
         review = QVBoxLayout(consent)
-        review.setContentsMargins(12, 12, 12, 12)
-        review.setSpacing(8)
-        review.addWidget(label("What Skyfall can share", "heading"))
+        review.setContentsMargins(12, 10, 12, 10)
+        review.setSpacing(6)
         self.controls_only = QCheckBox("Exclude screenshots and mouse actions")
         self.controls_only.setToolTip("Disables drawing and coordinate-based mouse tools for the model")
         self.details = label("")
         review.addWidget(self.details)
         review.addWidget(self.destination)
-        review.addWidget(self.controls_only)
-        self.review_each = QCheckBox("Review each task request and input")
-        self.review_each.setToolTip("Run or Guide · Review outgoing data before each step. No replay repairs.")
-        review.addWidget(self.review_each)
         review.addWidget(self.cloud)
         dlay.addWidget(consent)
-        self.done_btn = QPushButton("Use this model")
+        self.done_btn = QPushButton("Use Gemini")
         self.done_btn.setObjectName("primary")
         self.done_btn.clicked.connect(self.complete_setup)
         dlay.addWidget(self.done_btn)
+
+        self.advanced = QPushButton("Advanced")
+        self.advanced.setObjectName("link")
+        self.advanced.setCheckable(True)
+        self.advanced.toggled.connect(self.toggle_custom_model)
+        row(dlay, self.advanced).addStretch()
+        self.advanced_box = QFrame()
+        self.advanced_box.setObjectName("advancedBox")
+        adv = QVBoxLayout(self.advanced_box)
+        adv.setContentsMargins(10, 8, 10, 8)
+        adv.setSpacing(6)
+        adv.addWidget(self.port)
+        self.review_each = QCheckBox("Review each step before sending")
+        self.review_each.setToolTip("Off by default · Optional step-by-step payload inspection")
+        adv.addWidget(self.controls_only)
+        adv.addWidget(self.review_each)
+        dlay.addWidget(self.advanced_box)
+        self.advanced_box.hide()
+
         dlay = voice_page
+        def pref_row(text, widget):
+            r = QHBoxLayout()
+            r.setSpacing(10)
+            lbl = QLabel(text)
+            lbl.setMinimumWidth(148)
+            r.addWidget(lbl)
+            r.addWidget(widget, 1)
+            dlay.addLayout(r)
+
         self.listening = QComboBox()
         self.listening.addItems(["After “Skyfall”", "Push-to-Talk", "Muted"])
         self.listening.activated.connect(lambda i: self.set_mic(("wake", "ptt", "muted")[i]))
         self.speed = QComboBox()
         self.speed.addItems(["Deliberate", "Balanced", "Fast"])
         self.speed.setCurrentIndex(1)
-        row(dlay, QLabel("When to listen"), self.listening)
-        self.mic_info = label("Test the default input locally. No audio is saved or sent.")
-        dlay.addWidget(self.mic_info)
-        self.mic_test = button("Test microphone · 4 seconds", self.check_voice)
-        dlay.addWidget(self.mic_test)
-        self.mic_test_result.connect(self.voice_result)
-        row(dlay, QLabel("How quickly to click and type"), self.speed)
+        self.speed.currentIndexChanged.connect(lambda i: self.preferences.setValue("speed", i))
+        pref_row("When to listen", self.listening)
+        pref_row("Action speed", self.speed)
         self.shortcut = QComboBox()
         self.shortcut.addItems(list(SHORTCUTS))
         self.shortcut.setAccessibleName("Open or minimize Skyfall")
         self.shortcut.activated.connect(self.register_shortcut)
-        row(dlay, QLabel("Open or minimize · this session"), self.shortcut)
+        pref_row("Global shortcut", self.shortcut)
         self.instructions = QLineEdit()
-        self.instructions.setPlaceholderText("Custom instructions for model tasks · this session only")
+        self.instructions.setPlaceholderText("Custom instructions for AI tasks · this session only")
         self.instructions.setMaxLength(1000)
         dlay.addWidget(self.instructions)
         help_btn = QPushButton("Show getting started")
@@ -472,8 +510,16 @@ class Bar(QWidget):
         from skyfall.audio.control import Control
 
         self.voice = Control(self)
-        self.profiles = {name: (item[2], None, False) for name, item in PRESETS.items()}
+        saved_controls = self.preferences.value("controlsOnly", False, type=bool)
+        self.profiles = {name: (item[2], None, saved_controls) for name, item in PRESETS.items()}
         self.saved_keys = set()
+        self.key_states = {}
+        saved_mic = self.preferences.value("micMode", "wake")
+        if saved_mic in ("wake", "ptt", "muted"):
+            self.voice.speech.mode = saved_mic
+        saved_speed = self.preferences.value("speed", 1, type=int)
+        if 0 <= saved_speed <= 2:
+            self.speed.setCurrentIndex(saved_speed)
         preferred = self.preferences.value("provider", "Gemini")
         if preferred in PRESETS:
             self.vendor.setCurrentIndex(self.vendor.findData(preferred))
@@ -483,9 +529,15 @@ class Bar(QWidget):
         self.endpoint.textChanged.connect(self.reset_consent)
         self.port.valueChanged.connect(self.reset_consent)
         self.port.valueChanged.connect(self.reset_models)
-        self.controls_only.toggled.connect(self.reset_consent)
+        self.controls_only.toggled.connect(self._controls_only_changed)
         self.review_each.toggled.connect(self.reset_consent)
+        self.detect_credentials()
         self.configure_provider(self.vendor.currentData())
+        saved_hotkey = self.preferences.value("shortcut", "Off")
+        if saved_hotkey in SHORTCUTS and saved_hotkey != "Off":
+            idx = self.shortcut.findText(saved_hotkey)
+            if idx >= 0:
+                self.register_shortcut(idx)
 
         self.poll_timer = QTimer(self)
         self.poll_timer.timeout.connect(self._track_active)
@@ -511,6 +563,7 @@ class Bar(QWidget):
                 self.status.setText("Shortcut unavailable. Choose another shortcut.", error=True)
         self.hotkey = name
         self.shortcut.setCurrentText(name)
+        self.preferences.setValue("shortcut", name)
 
     def nativeEvent(self, event_type, message):
         if event_type == b"windows_generic_MSG" and getattr(self, "hotkey", "Off") != "Off":
@@ -522,6 +575,57 @@ class Bar(QWidget):
                     self.collapse()
                 return True, 0
         return super().nativeEvent(event_type, message)
+
+    def _on_annotations_changed(self, visible):
+        self.clear_btn.setVisible(visible)
+        self._sync_status_row()
+
+    def _sync_status_row(self):
+        show = (
+            self.section is not None
+            or self.status.is_warning
+            or self.status.text() not in QUIET_STATUSES
+            or not self.clear_btn.isHidden()
+            or not self.stop_btn.isHidden()
+        )
+        self.status_row.setVisible(show)
+
+    def _controls_only_changed(self):
+        self.preferences.setValue("controlsOnly", self.controls_only.isChecked())
+        self.reset_consent()
+
+    def _refresh_vendor_dot(self, name=None):
+        for i in range(self.vendor.count()):
+            item_name = self.vendor.itemData(i)
+            if name is not None and item_name != name:
+                continue
+            st = getattr(self, "key_states", {}).get(item_name, "missing")
+            dot = "local" if PROVIDERS[item_name].port else (
+                "ready" if st in ("session", "ready_saved", "ready_env") else (
+                    "warning" if st in ("mismatch", "invalid", "unavailable") else "missing"
+                )
+            )
+            self.vendor.setItemIcon(i, status_dot(dot))
+
+    def detect_credentials(self):
+        """Zero-network local check populating UI-only status badges; never mutates saved_keys."""
+        self.key_states = {}
+        for i in range(self.vendor.count()):
+            name = self.vendor.itemData(i)
+            provider = PROVIDERS[name]
+            if provider.port:
+                self.key_states[name] = "local"
+                continue
+            if name == HOSTED:
+                self.key_states[name] = "missing"
+                continue
+            target = "model/" + provider.credential if provider.credential else None
+            env_var = ENV_VARS.get(name)
+            self.key_states[name] = credential_status(
+                name, target, env_var, vault, session_key=(name == "Gemini" and bool(self.session_key))
+            )
+        self._refresh_vendor_dot()
+        self.update_access()
 
     def header_mode(self, panel):
         self.goal.setPlaceholderText("Type a note to place…" if self.section == 3 else {
@@ -536,9 +640,9 @@ class Bar(QWidget):
         self.more_btn.setVisible(not panel)
         self.composer.setVisible(not panel or self.section == 3)
         self.target_badge.setVisible(not panel)
-        self.voice_strip.setVisible(not panel)
         self.mode_btn.setVisible(not panel and self.prompt_mode != "run")
         self.show_mic_input(self.voice.speech.mode)
+        self._sync_status_row()
 
     def reset_panels(self):
         self.section = None
@@ -609,7 +713,10 @@ class Bar(QWidget):
         for i, page in enumerate(self.pages):
             page.setVisible(i == index)
         self.drawer.show()
-        if index == 1:
+        if index == 0:
+            self.detect_credentials()
+            self.configure_provider(self.vendor.currentData())
+        elif index == 1:
             self.refresh()
         self.fit()
         self.scroll.verticalScrollBar().setValue(0)
@@ -617,12 +724,28 @@ class Bar(QWidget):
     def update_access(self):
         name = self.vendor.currentData()
         connected = self.cloud.isChecked()
-        label = ("Claude" if name == "Anthropic" else name) if connected else "Connect AI"
-        self.access.setText(("● " if connected else "") + label)
-        self.access.setProperty("connected", "true" if connected else "false")
+        ready = any(
+            st in ("session", "ready_saved", "ready_env") for st in getattr(self, "key_states", {}).values()
+        )
+        short = SHORT_NAMES.get(name, name)
+        if connected:
+            text = f"● {short}"
+            self.access.setProperty("connected", "true")
+            self.access.setProperty("ready", "false")
+        elif ready:
+            text = "● Ready"
+            self.access.setProperty("connected", "false")
+            self.access.setProperty("ready", "true")
+        else:
+            text = "Connect AI"
+            self.access.setProperty("connected", "false")
+            self.access.setProperty("ready", "false")
+        self.access.setText(text)
+        if hasattr(self, "welcome_ai"):
+            self.welcome_ai.setText("Connect AI · Ready" if ready and not connected else "Connect AI")
         self.access.style().unpolish(self.access)
         self.access.style().polish(self.access)
-        self.access.setToolTip("Choose a model or change what Skyfall may share")
+        self.access.setToolTip("Choose a provider or change sharing access")
 
     def settings(self):
         if self.scroll.isHidden():
@@ -630,6 +753,12 @@ class Bar(QWidget):
         self.open_page(0)
 
     def eventFilter(self, watched, event):
+        if watched is self.goal and event.type() in (QEvent.FocusIn, QEvent.FocusOut):
+            focused = "true" if event.type() == QEvent.FocusIn else "false"
+            if self.composer.property("focused") != focused:
+                self.composer.setProperty("focused", focused)
+                self.composer.style().unpolish(self.composer)
+                self.composer.style().polish(self.composer)
         if watched is self.talk_btn and event.type() == QEvent.Hide and hasattr(self, "voice"):
             self.voice.speech.set_ptt(False)
         if watched is self.shell and event.type() == QEvent.LayoutRequest and self.scroll.isVisible():
@@ -642,7 +771,7 @@ class Bar(QWidget):
         if self.scroll.isHidden():
             self.adjustSize()
         else:
-            width = min(456, max(360, area.width() - 30))
+            width = min(480, max(360, area.width() - 30))
             if self.shell.width() != width:
                 self.shell.setFixedWidth(width)
             if not self.destination.isHidden():
@@ -652,6 +781,7 @@ class Bar(QWidget):
             self.shell.resize(width, height)
             gutter = self.scroll.verticalScrollBar().sizeHint().width() if height + 12 > area.height() else 0
             self.resize(min(area.width(), width + gutter + 12), min(area.height(), height + 12))
+            self._update_target_badge()
         self.move(max(area.left(), min(center - self.width() // 2, area.right() - self.width() + 1)),
                   max(area.top(), min(self.y(), area.bottom() - self.height() + 1)))
 
@@ -683,8 +813,22 @@ class Bar(QWidget):
         level = getattr(self.voice.speech, "level", 0)
         self.meter.setValue(level if visible and isinstance(level, int) else 0)
 
+    def _orb_state(self, mode, level):
+        if self.status.is_warning and not self.voice.paused and not self.busy():
+            return "error"
+        if self.voice.paused or (self.engine and self.engine.paused.is_set()):
+            return "paused"
+        if self.busy() or self.voice.pending:
+            return "thinking"
+        speech = self.voice.speech
+        ptt = getattr(getattr(speech, "ptt_active", None), "is_set", lambda: False)() is True
+        speaking = getattr(speech, "speaking", False) is True
+        if mode != "muted" and (ptt or self.voice.continuous or speaking or (isinstance(level, int) and level >= 12)):
+            return "listening"
+        return "idle"
+
     def sync_controls(self):
-        if self.pointer.isVisible():
+        if self.pointer.isVisible() and self.pointer.owner:
             owner, revision = self.pointer.owner
             if owner is not self.engine or owner.paused.is_set() or owner.steering.revision != revision:
                 self.pointer.hide()
@@ -694,22 +838,27 @@ class Bar(QWidget):
         mic_action = "Restore microphone" if mode == "muted" else "Mute microphone"
         self.mic_btn.setAccessibleName(mic_action)
         self.mic_btn.setToolTip(f"{mic_action} · {label}")
-        self.mic_btn.setIcon(icon("muted" if mode == "muted" else "mic"))
+        self.mic_btn.setIcon(icon("muted" if mode == "muted" else "mic", "#ff8c6b" if mode == "muted" else None))
         self.show_mic_input(mode)
+        level = getattr(self.voice.speech, "level", 0)
+        level = level if isinstance(level, int) and mode != "muted" else 0
+        state = self._orb_state(mode, level)
+        self.badge.set_state(state, level=level, muted=(mode == "muted"))
         active = self.busy()
         self.sidebar.stop_btn.setVisible(active)
         self.lock_provider(active)
         if (active and self.task_mode == "run" and self.engine
                 and not self.voice.paused and self.engine.paused.is_set()):
             self.voice.paused = True
-            self.status.setText("Mouse takeover or typing · Paused · Say Skyfall resume or expand to continue")
+            self.status.setText("Paused — you took control. Say resume or expand to continue.")
         self.resume_btn.setVisible(bool(active and self.task_mode == "run" and self.voice.paused))
         submit = "Update" if active and self.task_mode == "run" else self.prompt_mode.capitalize()
         self.run_btn.setToolTip(submit + " · Enter")
         self.run_btn.setAccessibleName(submit)
         self.stop_btn.setVisible(bool(active or self.recorder or self.voice.pending))
+        self._sync_status_row()
         if not self.compact.isHidden():
-            self.compact.refresh(active, label)
+            self.compact.refresh(active, label, state=state, level=level, muted=(mode == "muted"))
 
     def show_progress(self, message):
         if self.busy() and not self.voice.pending and not self.voice.paused:
@@ -720,7 +869,7 @@ class Bar(QWidget):
         super().showEvent(event)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton and event.position().y() <= 46:
+        if event.button() == Qt.LeftButton and event.position().y() <= 52:
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             event.accept()
 
@@ -743,18 +892,6 @@ class Bar(QWidget):
         self.title.setText("Tools and settings")
         self.header_mode(True)
         self.fit()
-
-    def check_voice(self):
-        speech = self.voice.speech
-        if self.voice.pending or self.recorder:
-            raise RuntimeError("Finish the current action before testing voice.")
-        speech.test_microphone(self.mic_test_result.emit)
-        self.mic_test.setEnabled(False)
-        self.mic_info.setText("Say “Skyfall help” now. Test audio stays on this PC and cannot run commands.")
-
-    def voice_result(self, message):
-        self.mic_info.setText(f"{self.voice.speech.device_name}\n{message}")
-        self.mic_test.setEnabled(True)
 
     def voice_draft(self, text):
         """A free-form utterance is a draft, never authorization to share."""
@@ -797,6 +934,7 @@ class Bar(QWidget):
     def set_mic(self, nxt):
         self.voice.speech.set_mode(nxt)
         self.voice.continuous = False
+        self.preferences.setValue("micMode", nxt)
         self.sync_controls()
         self.fit()
 
@@ -818,9 +956,13 @@ class Bar(QWidget):
             return
 
     def _update_target_badge(self):
+        max_w = 112 if self.shell.width() >= 440 else 68
+
         def target(text):
             self.target_badge.setToolTip(text + " · Choose an app")
-            self.target_badge.setText(self.target_badge.fontMetrics().elidedText(text, Qt.ElideRight, 122).replace("&", "&&"))
+            self.target_badge.setText(
+                self.target_badge.fontMetrics().elidedText(text, Qt.ElideRight, max_w).replace("&", "&&")
+            )
 
         manual = [self.items[i.row()] for i in self.targets.selectedIndexes()]
         if manual:
@@ -850,6 +992,7 @@ class Bar(QWidget):
             self.status.setText(
                 str(exc) if isinstance(exc, (RuntimeError, ValueError)) else type(exc).__name__, error=True
             )
+            self.scroll.ensureWidgetVisible(self.status)
 
     def refresh(self):
         selected_hwnds = {self.items[i.row()][0]["hwnd"] for i in self.targets.selectedIndexes()} if hasattr(self, "items") else set()
@@ -882,9 +1025,7 @@ class Bar(QWidget):
             QTimer.singleShot(1600, self.refresh)
 
     def lock_provider(self, locked):
-        for item in (self.probe_btn, self.catalog_btn):
-            item.setEnabled(not locked and not self.testing_model)
-        for field in (self.vendor,self.model,self.endpoint,self.port,self.controls_only,self.review_each,
+        for field in (self.vendor, self.model, self.endpoint, self.port, self.controls_only, self.review_each,
                       self.find_models, self.choices, self.advanced, self.done_btn):
             field.setEnabled(not locked)
         self.key_btn.setEnabled(not locked and (self.vendor.currentData() != HOSTED or self.cloud.isEnabled()))
@@ -913,73 +1054,6 @@ class Bar(QWidget):
                     raise RuntimeError(warning) from None
                 return env_key
             raise RuntimeError(f"Add a {provider} API key first.") from None
-
-    def test_provider(self, probe):
-        from skyfall.runtime import gemini, nvidia
-
-        provider = self.vendor.currentData()
-        if provider not in ("Gemini", "NVIDIA") or self.testing_model:
-            return
-        controls = self.controls_only.isChecked()
-        model = self.model.text().strip()
-        if probe and provider == "Gemini" and not gemini.MODEL.fullmatch(model):
-            raise ValueError("Choose a Gemini model first.")
-        if probe and provider == "NVIDIA" and not model:
-            raise ValueError("Choose an NVIDIA model first.")
-        question = (
-            f"Send one generated orange square and a color question to {model} at Google? This may use paid quota."
-            if probe else "Ask Google which Gemini models support content generation using your API key?"
-        )
-        if provider == "NVIDIA":
-            data = "a dummy text field" if controls else "a dummy field and an orange test image"
-            question = (f"Test {model} at integrate.api.nvidia.com with {data} and a tool request? This may use paid quota."
-                        if probe else "Get the public model list from integrate.api.nvidia.com? No key is sent.")
-        if QMessageBox.question(self, provider, question + "\n\nNo desktop, audio or task data will be sent.",
-                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-            return
-        if provider != self.vendor.currentData() or self.model.text().strip() != model or controls != self.controls_only.isChecked():
-            return
-        key = self.diagnostic_key(provider) if probe or provider == "Gemini" else None
-        self.reset_models()
-        generation = self.lookup
-        self.testing_model = True
-        self.lock_provider(False)
-        self.status.setText(f"Checking with {provider}…")
-
-        def worker():
-            result, message = None, ""
-            try:
-                if probe:
-                    message = gemini.probe(key, model) if provider == "Gemini" else nvidia.probe(key, model, controls)
-                else:
-                    result = gemini.models(key) if provider == "Gemini" else nvidia.models()
-            except RuntimeError as exc:
-                message = str(exc) if str(exc).startswith(("NVIDIA ", "Gemini ", "Check ", "The model ", "Store a ", "Could not reach ")) else f"{provider} check failed."
-            except Exception:  # noqa: BLE001 -- never surface SDK request or key
-                message = f"{provider} check failed. Check the connection and model."
-            self.checked_model.emit(generation, result, message)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def provider_result(self, generation, result, message):
-        self.testing_model = False
-        self.lock_provider(self.busy())
-        provider = self.vendor.currentData()
-        if self.busy() or generation != self.lookup or provider not in ("Gemini", "NVIDIA"):
-            return
-        if result:
-            self.show_models(generation, result)
-            if provider == "NVIDIA":
-                from skyfall.runtime.nvidia import FEATURED
-                for i, model in enumerate(result):
-                    self.choices.setItemData(i, model)
-                    self.choices.setItemText(i, FEATURED.get(model, model))
-            self.choices.setPlaceholderText(f"Select a {provider} model")
-            self.choices.setAccessibleName(f"Available {provider} models")
-            self.scroll.ensureWidgetVisible(self.choices)
-        else:
-            self.status.setText(message or f"No {provider} models available.", error=not message.startswith(f"{provider} verified"))
-            self.scroll.ensureWidgetVisible(self.status)
 
     def list_models(self):
         if not PROVIDERS[self.vendor.currentData()].port:
@@ -1030,20 +1104,29 @@ class Bar(QWidget):
                 self.controls_only.isChecked())
 
     def toggle_custom_model(self, checked):
+        self.advanced_box.setVisible(checked)
         self.model.setVisible(checked)
         name = self.vendor.currentData()
         if PROVIDERS[name].port:
             self.port.setVisible(checked)
-            self.advanced.setText("Hide server details" if checked else "Enter ID or change port")
+            self.advanced.setText("Hide advanced" if checked else "Advanced")
             if not checked:
                 self.model.setVisible(bool(self.model.text()))
+            self.fit()
             return
-        self.advanced.setText("Use suggested model" if checked else "Change model")
+        self.advanced.setText("Hide advanced" if checked else "Advanced")
+        if name == HOSTED:
+            self.model.setVisible(True)
+            self.port.hide()
+            self.fit()
+            return
+        self.port.hide()
         if name in PRESETS:
-            title, model, _, _ = PRESETS[name]
-            self.vendor.setItemText(self.vendor.currentIndex(), title + "   ·   " + ("Custom model" if checked else model))
+            title = PRESETS[name][0]
+            self.vendor.setItemText(self.vendor.currentIndex(), title + (" · Custom" if checked else ""))
         if not checked and name in PRESETS:
             self.model.setText(PRESETS[name][2])
+        self.fit()
 
     def credential_target(self):
         name = self.vendor.currentData()
@@ -1060,14 +1143,18 @@ class Bar(QWidget):
         name = self.vendor.currentData()
         model = self.model.text().strip()
         controls = self.controls_only.isChecked()
+        short = SHORT_NAMES.get(name, name)
+        self.done_btn.setText(f"Use {short}")
         self.destination.setVisible(name == HOSTED)
         self.details.setVisible(name != HOSTED)
         self.cloud.setEnabled(bool(model))
-        details = "Tasks, preferences, app names, history, control labels and geometry"
-        details += " · no images" if controls else " and masked window images"
+        details = "Shares your task, control labels, and "
+        details += "no images." if controls else "masked screenshots."
         self.key_btn.setEnabled(not self.busy())
         if name == HOSTED:
             self.cloud.setText("Allow this destination and data for this session")
+            hosted_details = "Tasks, preferences, app names, history, control labels and geometry"
+            hosted_details += " · no images" if controls else " and masked window images"
             try:
                 url, model, controls = self.hosted_scope()
             except ValueError:
@@ -1076,17 +1163,32 @@ class Bar(QWidget):
                 self.key_btn.setEnabled(False)
                 self.key_btn.setText("Add dedicated key…")
                 return
-            self.destination.setText(f"Send to {url}\nModel {model}\n{details}")
+            self.destination.setText(f"Send to {url}\nModel {model}\n{hosted_details}")
         else:
-            destination = f"{name} (127.0.0.1:{self.port.value()})" if PROVIDERS[name].port else name
-            self.details.setText(details + (". Drawing and mouse actions are off." if controls else "."))
-            self.cloud.setText(f"Allow sharing with {destination}\nfor this session")
-        saved = self.credential_target() in self.saved_keys
-        self.key_btn.setText("Key saved · Replace…" if saved else "Add API key…")
-        self.remove_key_btn.setVisible(saved and not PROVIDERS[name].port)
+            destination = f"{name} (127.0.0.1:{self.port.value()})" if PROVIDERS[name].port else short
+            self.details.setText(details)
+            self.cloud.setText(f"Allow sharing with {destination} for this session")
+        target = self.credential_target()
+        state = getattr(self, "key_states", {}).get(name, "missing")
+        saved = target in self.saved_keys or state in ("ready_saved", "mismatch")
+        if target in self.saved_keys and state != "mismatch":
+            self.key_states[name] = "ready_saved"
+        self._refresh_vendor_dot(name)
         if name == "Gemini" and self.session_key:
             self.key_btn.setText("Session key · Replace…")
             self.remove_key_btn.setVisible(False)
+        elif state == "mismatch":
+            self.key_btn.setText("Wrong key saved · Replace…")
+            self.remove_key_btn.setVisible(not PROVIDERS[name].port)
+        elif target in self.saved_keys or state == "ready_saved":
+            self.key_btn.setText("Key saved · Replace…")
+            self.remove_key_btn.setVisible(not PROVIDERS[name].port)
+        elif state == "ready_env":
+            self.key_btn.setText("Env key ready · Replace…")
+            self.remove_key_btn.setVisible(False)
+        else:
+            self.key_btn.setText("Add API key…")
+            self.remove_key_btn.setVisible(saved and not PROVIDERS[name].port)
 
     def configure_provider(self, name):
         self.reset_models()
@@ -1096,37 +1198,34 @@ class Bar(QWidget):
             )
         self.active_provider = name
         provider = PROVIDERS[name]
-        self.catalog_btn.setVisible(name in ("Gemini", "NVIDIA"))
-        self.catalog_btn.setText(f"List {name} models")
-        self.probe_btn.setText(f"Test {name}")
-        with QSignalBlocker(self.review_each):
-            self.review_each.setChecked(name in ("Gemini", "NVIDIA"))
-        self.probe_btn.setVisible(name in ("Gemini", "NVIDIA"))
-        self.choices.setAccessibleName("Available local models")
         model, port, controls = self.profiles.get(name, ("", provider.port, False))
         self.port.hide()
         self.find_models.setVisible(bool(provider.port))
         self.endpoint.setVisible(name == HOSTED)
         self.key_btn.setVisible(not provider.port)
-        self.advanced.setVisible(name != HOSTED)
+        self.advanced.setVisible(True)
         custom = name in PRESETS and PRESETS[name][2] != model
         with QSignalBlocker(self.advanced):
             self.advanced.setChecked(custom)
-        self.advanced.setText("Use suggested model" if custom else "Change model")
+        self.advanced_box.setVisible(custom)
+        self.advanced.setText("Hide advanced" if custom else "Advanced")
+        state = getattr(self, "key_states", {}).get(name, "missing")
         if name == HOSTED:
-            hint = "Enter the full chat address, a key reserved for this service and the model ID. Only use a service you trust."
+            hint = "Enter your HTTPS endpoint, dedicated key, and model ID."
         elif provider.port:
             self.port.setValue(port)
-            self.advanced.setText("Enter ID or change port")
-            hint = "Start your local server and load a model that can use tools. Find it below or enter its ID. No key needed. The server may forward data."
+            hint = "Pick a model running on this PC."
+        elif state == "mismatch":
+            hint = f"Saved key looks wrong for {SHORT_NAMES.get(name, name)}. Replace or remove it."
+        elif state in ("session", "ready_saved", "ready_env"):
+            hint = f"Key ready — allow sharing below and click Use {SHORT_NAMES.get(name, name)}."
         else:
-            title, model_name, _, _ = PRESETS[name]
-            self.vendor.setItemText(self.vendor.currentIndex(), title + "   ·   " + ("Custom model" if custom else model_name))
-            hint = (f"We’ve picked a model for you. Add an API key from {PRESETS[name][3]} "
-                    "or use a saved key. API charges are separate from a chat subscription.")
-        if name == "NVIDIA":
-            hint = ("Use an API key from build.nvidia.com. Nemotron 3.5 Super VL supports tools quickly. "
-                    "Enable Exclude screenshots if NVIDIA image screening is temporarily unavailable.")
+            hint = f"Paste your {PRESETS[name][3]} API key to get started."
+        if name in PRESETS:
+            self.vendor.setItemText(
+                self.vendor.currentIndex(),
+                PRESETS[name][0] + (" · Custom" if custom else ""),
+            )
         self.provider_hint.setText(hint)
         self.controls_only.setChecked(controls)
         self.model.setText(model)
@@ -1147,16 +1246,23 @@ class Bar(QWidget):
             target = self.credential_target()
             if target and target not in self.saved_keys and not (name == "Gemini" and self.session_key):
                 credential = PROVIDERS[name].credential
-                configured = credential and os.environ.get(credential.upper() + "_API_KEY")
-                if not configured:
+                env_key = credential and os.environ.get(credential.upper() + "_API_KEY")
+                if env_key:
+                    if warning := key_mismatch(name, env_key):
+                        raise ValueError(warning)
+                else:
                     saved_val = vault(target)
                     if not saved_val:
                         raise ValueError("Add an API key for this service first.")
                     if credential:
-                        self.saved_keys.add(target)
                         if warning := key_mismatch(name, saved_val):
+                            self.key_states[name] = "mismatch"
+                            self._refresh_vendor_dot(name)
                             self.remove_key_btn.show()
                             raise ValueError(warning)
+                        self.saved_keys.add(target)
+                        self.key_states[name] = "ready_saved"
+                        self._refresh_vendor_dot(name)
             self.configured_planner()
         except (pywintypes.error, OSError, UnicodeError):
             self.cloud.setChecked(False)
@@ -1203,15 +1309,16 @@ class Bar(QWidget):
             prompt = "Dedicated API key for\n"+textwrap.fill(endpoint.url,55)
         elif credential:
             target="model/"+credential
-            prompt = f"{name} API key from {PRESETS[name][3]}\nSaved in Windows Credential Manager on this PC."
+            prompt = f"{name} API key from {PRESETS[name][3]}"
         else:
             return
-        key, ok = QInputDialog.getText(self, "Save API key on this PC", prompt, QLineEdit.Password)
+        key, ok = QInputDialog.getText(self, "Save API key", prompt, QLineEdit.Password)
         if ok and key:
-            if not key.isascii() or not key.isprintable() or " " in key:
+            verdict = check_key(name, key)
+            if verdict == "invalid":
                 raise ValueError("Check the API key for spaces or invalid characters.")
-            if warning := key_mismatch(name, key):
-                raise ValueError(warning)
+            if verdict == "mismatch":
+                raise ValueError(key_mismatch(name, key))
             if target != self.credential_target() or name != self.vendor.currentData():
                 raise ValueError("The service changed. Add the key again for the selected service.")
             try:
@@ -1223,14 +1330,16 @@ class Bar(QWidget):
                 ) != QMessageBox.Yes:
                     raise ValueError("Cannot save the key. Check Windows Credential Manager.") from None
                 self.session_key = key
+                self.key_states[name] = "session"
                 self.reset_consent()
                 self.status.setText("Gemini key held in memory for this session only.")
                 return
             if name == "Gemini":
                 self.session_key = None
             self.saved_keys.add(target)
+            self.key_states[name] = "ready_saved"
             self.reset_consent()
-            self.status.setText("Saved to Windows Credential Manager")
+            self.status.setText(f"Key saved — allow sharing below and click Use {SHORT_NAMES.get(name, name)}.")
 
     def remove_key(self):
         target = self.credential_target()
@@ -1241,8 +1350,15 @@ class Bar(QWidget):
         except (pywintypes.error, OSError, UnicodeError):
             raise ValueError("Cannot remove the saved key. Check Windows Credential Manager.") from None
         self.saved_keys.discard(target)
+        name = self.vendor.currentData()
+        env_var = ENV_VARS.get(name)
+        env_val = os.environ.get(env_var) if env_var else None
+        if env_val and check_key(name, env_val) == "ok":
+            self.key_states[name] = "ready_env"
+        else:
+            self.key_states[name] = "missing"
         self.reset_consent()
-        self.status.setText("Saved key removed from Windows Credential Manager.")
+        self.status.setText("Saved key removed.")
 
     def review_frame(self, engine, task, obs):
         ticket = {"engine": engine, "task": task, "obs": obs, "event": threading.Event(),
@@ -1453,27 +1569,40 @@ class Bar(QWidget):
             # selected account fixed even if the saved key is later removed.
             credential = PROVIDERS[self.vendor.currentData()].credential
             if credential and os.environ.get(credential.upper() + "_API_KEY") and not (credential == "Gemini" and self.session_key):
+                env_val = os.environ[credential.upper() + "_API_KEY"]
                 target = self.credential_target()
                 if target not in self.saved_keys:
                     try:
                         saved_val = vault(target)
                         if saved_val:
-                            self.saved_keys.add(target)
                             if warning := key_mismatch(self.vendor.currentData(), saved_val):
+                                self.key_states[self.vendor.currentData()] = "mismatch"
+                                self._refresh_vendor_dot(self.vendor.currentData())
                                 self.cloud.setChecked(False)
                                 self.remove_key_btn.show()
                                 self.status.setText(warning, error=True)
                                 return
+                            self.saved_keys.add(target)
+                            self.key_states[self.vendor.currentData()] = "ready_saved"
+                            self._refresh_vendor_dot(self.vendor.currentData())
+                        elif warning := key_mismatch(self.vendor.currentData(), env_val):
+                            self.cloud.setChecked(False)
+                            self.status.setText(warning, error=True)
+                            return
                     except pywintypes.error as error:
                         if error.winerror != 1168:  # ERROR_NOT_FOUND
                             self.cloud.setChecked(False)
                             self.status.setText("Cannot check your saved key. Check Windows Credential Manager.", error=True)
                             return
+                        if warning := key_mismatch(self.vendor.currentData(), env_val):
+                            self.cloud.setChecked(False)
+                            self.status.setText(warning, error=True)
+                            return
                     except (OSError, UnicodeError):
                         self.cloud.setChecked(False)
                         self.status.setText("Cannot check your saved key. Check Windows Credential Manager.", error=True)
                         return
-                self.key_btn.setText("Key saved · Replace…" if target in self.saved_keys else "Environment key · Replace…")
+                self.key_btn.setText("Key saved · Replace…" if target in self.saved_keys else "Env key ready · Replace…")
         if allowed or not self.busy() or self.task_mode not in ("run", "guide","replay"):
             return
         if self.task_mode == "run" and self.engine and not self.voice.pending:
@@ -1563,8 +1692,6 @@ class Bar(QWidget):
         self.collapse()
 
     def start(self, mode, steps=None, inputs=None, *, offline=False):
-        if not self.mic_test.isEnabled():
-            raise ValueError("Wait for the microphone test to finish.")
         self.annotations.cancel()
         if mode in ("run", "guide") and not self.goal.text().strip():
             raise ValueError("Describe a task first")

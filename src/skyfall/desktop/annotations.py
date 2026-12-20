@@ -114,7 +114,7 @@ def fragment_envelope(points, previous, width, old_width):
 def selection_border(painter, item):
     if item.selected:
         painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor("#175ecc"), 1, Qt.DashLine))
+        painter.setPen(QPen(QColor("#ff8a32"), 1, Qt.DashLine))
         painter.drawRect(item.rect().adjusted(1, 1, -2, -2))
 
 
@@ -319,14 +319,14 @@ class Placement(QWidget):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             # Non-zero alpha lets the temporary placement layer receive mouse events on Windows.
-            painter.fillRect(self.rect(), QColor(14, 36, 65, 12))
+            painter.fillRect(self.rect(), QColor(18, 16, 14, 14))
             if self.points and not self.note and self.mode == "draw":
                 paint_line(painter, self.points, *self.ink)
             if self.mode == "erase" and self.points:
                 painter.fillPath(sweep(self.points, self.ink[1]), QColor(250, 250, 250, 180))
             if self.mode == "group":
-                painter.setPen(QPen(QColor("#175ecc"), 2, Qt.DashLine))
-                painter.setBrush(QColor(30, 100, 230, 28))
+                painter.setPen(QPen(QColor("#ff8a32"), 2, Qt.DashLine))
+                painter.setBrush(QColor(255, 138, 50, 32))
                 if self.points:
                     painter.drawRect(QRect(self.points.first(), self.points.last()).normalized())
                 if self.group_box.isValid():
@@ -336,7 +336,7 @@ class Placement(QWidget):
                             self.group_box.bottomRight() - QPoint(7, 7),
                             self.group_box.bottomRight() + QPoint(7, 7),
                         ),
-                        QColor("#175ecc"),
+                        QColor("#ff8a32"),
                     )
             if not self.points:
                 hint = "Click to place note" if self.note else "Drag to draw · Release to finish"
@@ -346,11 +346,12 @@ class Placement(QWidget):
                     hint = "Drag to move · Click to edit"
                 elif self.mode == "group":
                     hint = (
-                        "Drag inside to move · Drag blue corner to resize"
+                        "Drag inside to move · Drag orange corner to resize"
                         if self.group_box.isValid()
                         else "Drag a box around marks"
                     )
-                rect = QRect((self.width() - 560) // 2, 14, 560, 36)
+                banner_w = min(560, max(260, self.width() - 32))
+                rect = QRect((self.width() - banner_w) // 2, 14, banner_w, 36)
                 painter.setBrush(QColor("#24262c"))
                 painter.setPen(Qt.NoPen)
                 painter.drawRoundedRect(rect, 18, 18)

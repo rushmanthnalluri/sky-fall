@@ -341,6 +341,7 @@ def test_provider_calls_render_and_clear_marks(monkeypatch, provider, mode, scop
         bar.vendor.setCurrentIndex(bar.vendor.findData(provider))
         bar.model.setText("fixture-model")
         bar.speed.setCurrentText("Fast")
+        bar.review_each.setChecked(provider == "Gemini")
         bar.cloud.setChecked(True)
         bar.goal.setText(
             "Draw, label, then clear "
