@@ -2,8 +2,47 @@ from pathlib import Path
 
 from .planner import validate
 
+_SAFE_APPS = (
+    "code.exe",
+    "excel.exe",
+    "chrome.exe",
+    "explorer.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "notepad.exe",
+    "obsidian.exe",
+)
+_SAFE_NAV_KEYS = {
+    "tab",
+    "shift+tab",
+    "esc",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+    "left",
+    "right",
+    "up",
+    "down",
+    "ctrl+f",
+}
+_USER_SAFE_CHORDS = {
+    *_SAFE_NAV_KEYS,
+    "ctrl+c",
+    "ctrl+a",
+    "ctrl+z",
+    "ctrl+l",
+    "ctrl+t",
+    "ctrl+tab",
+    "ctrl+shift+tab",
+    "ctrl+r",
+    "f5",
+    "alt+left",
+    "alt+right",
+}
 
-def decide(app, op, args, node, secret=False):
+
+def decide(app, op, args, node, secret=False, origin="planner"):
     validate(op, args)
     exe = Path(app).name.lower()
     if exe in {
@@ -20,7 +59,9 @@ def decide(app, op, args, node, secret=False):
     if op == "tile":
         return "allow" if args["side"] in ("left", "right") else "deny"
     if op in ("click", "hover", "drag", "scroll"):
-        return "allow" if op == "hover" else "confirm"
+        if op == "hover" or (op == "scroll" and origin == "user"):
+            return "allow"
+        return "confirm"
     if not node or node["id"] != args["id"] or node["source"] == "ocr":
         return "deny"
     label = (node["name"] + " " + node["aid"]).lower()
@@ -52,7 +93,8 @@ def decide(app, op, args, node, secret=False):
             return "confirm"
         return "allow"
     if op in ("shortcut", "hold") and node["focus"]:
-        if exe == "adobe premiere pro.exe" and args["chord"].lower() in (
+        chord = args["chord"].lower()
+        if exe == "adobe premiere pro.exe" and chord in (
             "j",
             "k",
             "l",
@@ -66,21 +108,11 @@ def decide(app, op, args, node, secret=False):
             "right",
         ):
             return "allow"
-        if args["chord"] in (
-            "Tab",
-            "Shift+Tab",
-            "Esc",
-            "Home",
-            "End",
-            "PageUp",
-            "PageDown",
-            "Left",
-            "Right",
-            "Up",
-            "Down",
-        ) and exe in ("code.exe", "excel.exe", "chrome.exe", "explorer.exe"):
+        if op == "shortcut" and origin == "user" and chord in _USER_SAFE_CHORDS:
             return "allow"
-        if args["chord"] in ("Ctrl+F", "Ctrl+H") and exe in ("code.exe", "excel.exe"):
+        if chord in _SAFE_NAV_KEYS and exe in _SAFE_APPS:
+            return "allow"
+        if chord in ("ctrl+f", "ctrl+h") and exe in ("code.exe", "excel.exe"):
             return "allow"
         if args["chord"] == "Enter":
             if exe == "excel.exe" and (

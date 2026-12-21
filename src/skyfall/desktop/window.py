@@ -66,6 +66,16 @@ QUIET_STATUSES = (
     "Push-to-Talk ready · Hold Ctrl+Space or Talk",
     "Microphone muted · Click the microphone to resume",
 )
+LOCAL_COMMANDS = (
+    "list windows",
+    "help",
+    "list workflows",
+    "practice",
+    "open practice",
+    "clear screen",
+    "show conversation",
+    "hide conversation",
+)
 
 
 def _stylesheet():
@@ -352,10 +362,13 @@ class Bar(QWidget):
 
         self.ink_style = QComboBox()
         self.ink_style.addItems(["Pen", "Marker"])
+        self.ink_style.setAccessibleName("Drawing tool")
         self.ink_color = QComboBox()
         self.ink_color.addItems(["Blue", "Red", "Green", "Yellow", "Purple"])
+        self.ink_color.setAccessibleName("Drawing color")
         self.ink_width = QComboBox()
         self.ink_width.addItems(["2 px", "4 px", "8 px", "16 px", "24 px"])
+        self.ink_width.setAccessibleName("Drawing and eraser width")
         self.ink_width.setCurrentIndex(1)
         self.ink_style.activated.connect(lambda i: self.ink_width.setCurrentIndex(3 if i else 1))
         clear_generated = QPushButton("Clear assistant marks")
@@ -368,6 +381,7 @@ class Bar(QWidget):
         win_label.setObjectName("muted")
         dlay.addWidget(win_label)
         self.targets = QListWidget()
+        self.targets.setAccessibleName("Open windows")
         self.targets.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.targets.setFixedHeight(92)
         self.targets.itemSelectionChanged.connect(self._update_target_badge)
@@ -409,6 +423,7 @@ class Bar(QWidget):
         self.port = QSpinBox()
         self.port.setRange(1024, 65535)
         self.port.setPrefix("Port ")
+        self.port.setAccessibleName("Local server port")
         self.port.setToolTip("Server on this PC at 127.0.0.1")
         self.lookup = 0
         self.find_models = button("Find local models", self.list_models)
@@ -470,15 +485,18 @@ class Bar(QWidget):
             r.setSpacing(10)
             lbl = QLabel(text)
             lbl.setMinimumWidth(148)
+            lbl.setBuddy(widget)
             r.addWidget(lbl)
             r.addWidget(widget, 1)
             dlay.addLayout(r)
 
         self.listening = QComboBox()
         self.listening.addItems(["After “Skyfall”", "Push-to-Talk", "Muted"])
+        self.listening.setAccessibleName("When to listen")
         self.listening.activated.connect(lambda i: self.set_mic(("wake", "ptt", "muted")[i]))
         self.speed = QComboBox()
         self.speed.addItems(["Deliberate", "Balanced", "Fast"])
+        self.speed.setAccessibleName("Action speed")
         self.speed.setCurrentIndex(1)
         self.speed.currentIndexChanged.connect(lambda i: self.preferences.setValue("speed", i))
         pref_row("When to listen", self.listening)
@@ -488,8 +506,13 @@ class Bar(QWidget):
         self.shortcut.setAccessibleName("Open or minimize Skyfall")
         self.shortcut.activated.connect(self.register_shortcut)
         pref_row("Global shortcut", self.shortcut)
+        self.voice_only = QCheckBox("Voice-only mode (ignore pointer jitter)")
+        self.voice_only.setToolTip("Keep tasks running when an eye-tracker or head-mouse moves the pointer")
+        self.voice_only.toggled.connect(lambda checked: self.preferences.setValue("voiceOnly", checked))
+        dlay.addWidget(self.voice_only)
         self.instructions = QLineEdit()
         self.instructions.setPlaceholderText("Custom instructions for AI tasks · this session only")
+        self.instructions.setAccessibleName("Custom instructions for AI tasks")
         self.instructions.setMaxLength(1000)
         dlay.addWidget(self.instructions)
         help_btn = QPushButton("Show getting started")
@@ -509,14 +532,15 @@ class Bar(QWidget):
         self.refresh()
         from skyfall.audio.control import Control
 
+        saved_mic = self.preferences.value("micMode", "wake")
         self.voice = Control(self)
         saved_controls = self.preferences.value("controlsOnly", False, type=bool)
         self.profiles = {name: (item[2], None, saved_controls) for name, item in PRESETS.items()}
         self.saved_keys = set()
         self.key_states = {}
-        saved_mic = self.preferences.value("micMode", "wake")
         if saved_mic in ("wake", "ptt", "muted"):
             self.voice.speech.mode = saved_mic
+        self.voice_only.setChecked(self.preferences.value("voiceOnly", False, type=bool))
         saved_speed = self.preferences.value("speed", 1, type=int)
         if 0 <= saved_speed <= 2:
             self.speed.setCurrentIndex(saved_speed)
@@ -546,6 +570,9 @@ class Bar(QWidget):
         self._track_active()
         self.sync_controls()
         self.shell.installEventFilter(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.focusChanged.connect(self._ensure_focus_visible)
         self.fit()
 
     def register_shortcut(self, index):
@@ -652,11 +679,85 @@ class Bar(QWidget):
         self.title.setText("Skyfall")
         self.scroll.verticalScrollBar().setValue(0)
 
+    def _say(self, text):
+        if hasattr(self, "voice") and hasattr(getattr(self.voice, "speech", None), "say"):
+            self.voice.speech.say(text)
+
+    def _ensure_focus_visible(self, _old, new):
+        if new is not None and not self.scroll.isHidden() and self.shell.isAncestorOf(new):
+            self.scroll.ensureWidgetVisible(new)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            if self.tools.isVisible() or self.drawer.isVisible():
+                self.home()
+            else:
+                self.collapse()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def home(self):
         self.reset_panels()
         self.welcome.hide()
         self.fit()
         self.goal.setFocus()
+
+    def show_home(self):
+        if self.scroll.isHidden():
+            self.expand()
+        self.home()
+
+    def set_prompt_mode(self, mode):
+        if mode not in ("run", "guide", "local"):
+            self.status.setText("Choose run, guide, or local mode.", error=True)
+            return False
+        self.use_prompt(mode)
+        return True
+
+    def clear_draft(self):
+        self.goal.clear()
+        self.status.setText("Draft cleared")
+
+    def send_draft(self):
+        if self.busy():
+            msg = "Task active. Say stop before sending a new draft."
+            self.status.setText(msg)
+            self._say(msg)
+            return False
+        text = self.goal.text().strip()
+        if not text:
+            msg = "Draft is empty. Dictate or type a task first."
+            self.status.setText(msg, error=True)
+            self._say(msg)
+            return False
+        local = (
+            self.section == 3
+            or self.prompt_mode == "local"
+            or text.casefold() in LOCAL_COMMANDS
+            or text.casefold().startswith("open ")
+        )
+        if not local and not self.cloud.isChecked():
+            msg = (
+                "Allow local server access before sending."
+                if PROVIDERS[self.vendor.currentData()].port
+                else "Connect AI and allow cloud access before sending."
+            )
+            self.status.setText(msg, error=True)
+            self._say(msg)
+            return False
+        self.submit()
+        return True
+
+    def read_last_reply(self):
+        for role, body in reversed(self.sidebar.entries):
+            if role == "Model reply" and body.strip():
+                text = body.strip()
+                self._say(text)
+                return text
+        self.status.setText("No reply yet.")
+        self._say("No reply yet.")
+        return ""
 
     def use_prompt(self, mode):
         self.prompt_mode = mode
@@ -730,17 +831,21 @@ class Bar(QWidget):
         short = SHORT_NAMES.get(name, name)
         if connected:
             text = f"● {short}"
+            acc = f"AI connected: {short}. Open provider settings"
             self.access.setProperty("connected", "true")
             self.access.setProperty("ready", "false")
         elif ready:
             text = "● Ready"
+            acc = "AI key ready. Open provider settings"
             self.access.setProperty("connected", "false")
             self.access.setProperty("ready", "true")
         else:
             text = "Connect AI"
+            acc = "Connect AI"
             self.access.setProperty("connected", "false")
             self.access.setProperty("ready", "false")
         self.access.setText(text)
+        self.access.setAccessibleName(acc)
         if hasattr(self, "welcome_ai"):
             self.welcome_ai.setText("Connect AI · Ready" if ready and not connected else "Connect AI")
         self.access.style().unpolish(self.access)
@@ -850,7 +955,9 @@ class Bar(QWidget):
         if (active and self.task_mode == "run" and self.engine
                 and not self.voice.paused and self.engine.paused.is_set()):
             self.voice.paused = True
-            self.status.setText("Paused — you took control. Say resume or expand to continue.")
+            msg = "Paused — you took control. Say resume or stop."
+            self.status.setText(msg)
+            self._say(msg)
         self.resume_btn.setVisible(bool(active and self.task_mode == "run" and self.voice.paused))
         submit = "Update" if active and self.task_mode == "run" else self.prompt_mode.capitalize()
         self.run_btn.setToolTip(submit + " · Enter")
@@ -897,22 +1004,30 @@ class Bar(QWidget):
         """A free-form utterance is a draft, never authorization to share."""
         if (self.busy() or self.recorder or self.voice.pending or self.section is not None
                 or QApplication.activeModalWidget() or self.tools.isVisible()):
-            self.status.setText("Return to the task box to dictate a request.")
+            msg = "Return to the task box to dictate a request."
+            self.status.setText(msg)
+            self._say(msg)
             return
         if self.prompt_mode == "local":
-            self.status.setText("Try “list windows” or exit Offline command to dictate an AI task.")
+            msg = "Try “list windows” or exit Offline command to dictate an AI task."
+            self.status.setText(msg)
+            self._say(msg)
             return
         if self.goal.text().strip():
-            self.status.setText("Kept your existing draft. Clear the box to dictate another task.")
+            msg = "Kept your existing draft. Say clear draft first."
+            self.status.setText(msg)
+            self._say(msg)
             return
         if self.scroll.isHidden():
             self.expand()
         self.goal.setText(text)
         self.goal.setFocus()
         if self.cloud.isChecked():
-            self.status.setText("Check the task and app, then press Enter to send.")
+            msg = "Draft ready. Say send draft or press Enter."
         else:
-            self.status.setText("Draft only. Choose Connect AI to use a model.")
+            msg = "Draft saved. Connect AI first."
+        self.status.setText(msg)
+        self._say(msg)
 
     def hold_voice(self):
         selected = [self.items[i.row()] for i in self.targets.selectedIndexes()]
@@ -959,6 +1074,7 @@ class Bar(QWidget):
         max_w = 112 if self.shell.width() >= 440 else 68
 
         def target(text):
+            self.target_badge.setAccessibleName(text + " · Choose an app")
             self.target_badge.setToolTip(text + " · Choose an app")
             self.target_badge.setText(
                 self.target_badge.fontMetrics().elidedText(text, Qt.ElideRight, max_w).replace("&", "&&")
@@ -999,7 +1115,7 @@ class Bar(QWidget):
         self.targets.clear()
         self.items = list(windows().values())
         for idx, (b, app) in enumerate(self.items):
-            self.targets.addItem(Path(app).stem + "    ·    " + gui.GetWindowText(b["hwnd"])[:95])
+            self.targets.addItem(f"{idx + 1} · " + Path(app).stem + "    ·    " + gui.GetWindowText(b["hwnd"])[:95])
             if b["hwnd"] in selected_hwnds:
                 self.targets.item(idx).setSelected(True)
         self._update_target_badge()
@@ -1017,11 +1133,20 @@ class Bar(QWidget):
         return []
 
     def open_app(self):
-        entries = sorted(discover())
-        labels = [name + "  ·  " + p for name, p in entries]
+        catalog = discover()
+        rank = {"link": 0, "packaged": 1, "exe": 2}
+        unique = {}
+        for entry in sorted(catalog, key=lambda k: (rank.get(catalog[k], 3), k[0].casefold(), k[1].casefold())):
+            unique.setdefault(entry[0].casefold(), entry)
+        entries = sorted(unique.values(), key=lambda k: (k[0].casefold(), k[1].casefold()))
+        labels = [f"{name}  ·  {p}" for name, p in entries]
+        if not labels:
+            self.status.setText("No installed apps found.")
+            return
         item, ok = QInputDialog.getItem(self, "Start an application", "Installed apps", labels, 0, False)
-        if ok:
-            launch(entries[labels.index(item)])
+        if ok and item in labels:
+            chosen = entries[labels.index(item)]
+            launch(chosen, catalog[chosen])
             QTimer.singleShot(1600, self.refresh)
 
     def lock_provider(self, locked):
@@ -1527,6 +1652,7 @@ class Bar(QWidget):
                         raise RuntimeError("Model access disabled")
                     self.sidebar.add("Model reply", args["text"])
                     self.sidebar.open()
+                    self._say("Reply ready. Say read reply to hear it.")
                     feedback = None
                 else:
                     feedback = self.annotations.render(binding, region, op, args)
@@ -1632,16 +1758,7 @@ class Bar(QWidget):
             if self.prompt_mode == "local" or (
                 not self.cloud.isChecked()
                 and (
-                    text.casefold() in (
-                        "list windows",
-                        "help",
-                        "list workflows",
-                        "practice",
-                        "open practice",
-                        "clear screen",
-                        "show conversation",
-                        "hide conversation",
-                    )
+                    text.casefold() in LOCAL_COMMANDS
                     or text.casefold().startswith("open ")
                 )
             ):
@@ -1713,7 +1830,7 @@ class Bar(QWidget):
         if self.instructions.text().strip():
             goal += "\nPreferences: " + self.instructions.text().strip()
         delay = (0.8, 0.2, 0)[self.speed.currentIndex()]
-        self.surface = Surface(watch_mouse=True) if mode == "run" else Surface()
+        self.surface = Surface(watch_mouse=not self.voice_only.isChecked()) if mode == "run" else Surface()
         if mode in ("run", "guide"):
             self.sidebar.add("You", self.goal.text())
         self.engine = None
@@ -1788,9 +1905,17 @@ class Bar(QWidget):
     def stop(self):
         if self.review_panel:
             self.review_panel.reject()
+        modal = QApplication.activeModalWidget()
+        if modal is not None and modal.isVisible():
+            if hasattr(modal, "reject"):
+                modal.reject()
+            else:
+                modal.close()
         if self.practice:
             self.practice.stop()
         self.pointer.hide()
+        if hasattr(self, "voice") and hasattr(getattr(self.voice, "speech", None), "hush"):
+            self.voice.speech.hush()
         self.voice.answer(False)
         self.voice.paused = False
         self.resume_btn.hide()
@@ -1804,6 +1929,12 @@ class Bar(QWidget):
             self.surface.close()
 
     def closeEvent(self, event):
+        app = QApplication.instance()
+        if app is not None:
+            try:
+                app.focusChanged.disconnect(self._ensure_focus_visible)
+            except (TypeError, RuntimeError):
+                pass
         if self.practice:
             self.practice.close()
         self.session_key = None

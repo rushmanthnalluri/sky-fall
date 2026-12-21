@@ -1,9 +1,11 @@
 import ctypes as c
 import os
+import threading
 import time
 import winreg
 from pathlib import Path
 
+import pythoncom
 import pywintypes
 import win32api
 import win32com.client
@@ -13,12 +15,40 @@ import win32process
 
 from skyfall.runtime.surface import identity
 
+_DISCOVER_TTL = 60.0
+_CACHE = (0.0, None)
+_CACHE_LOCK = threading.Lock()
+_CACHE_GEN = 0
 
-def discover():
+
+def invalidate():
+    global _CACHE, _CACHE_GEN
+    with _CACHE_LOCK:
+        _CACHE = (0.0, None)
+        _CACHE_GEN += 1
+
+
+def discover(refresh=False):
+    global _CACHE
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached_at, cached = _CACHE
+        gen = _CACHE_GEN
+        if not refresh and cached is not None and now - cached_at < _DISCOVER_TTL:
+            return dict(cached)
     result = {}
     for root in ("APPDATA", "PROGRAMDATA"):
-        for link in (Path(os.environ[root]) / "Microsoft/Windows/Start Menu/Programs").rglob("*.lnk"):
-            result[(link.stem, str(link))] = "link"
+        base = os.environ.get(root)
+        if not base:
+            continue
+        programs = Path(base) / "Microsoft/Windows/Start Menu/Programs"
+        try:
+            if not programs.is_dir():
+                continue
+            for link in programs.rglob("*.lnk"):
+                result[(link.stem, str(link))] = "link"
+        except OSError:
+            continue
     for hive in [winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE]:
         for view in [winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY]:
             try:
@@ -28,21 +58,45 @@ def discover():
                     for i in range(winreg.QueryInfoKey(key)[0]):
                         try:
                             name = winreg.EnumKey(key, i)
-                            path = Path(os.path.expandvars(winreg.QueryValue(key, name).strip('"')))
-                            if path.suffix.lower() == ".exe" and path.is_absolute() and path.is_file():
+                            raw = os.path.expandvars(winreg.QueryValue(key, name).strip('"'))
+                            if raw.startswith("\\\\"):
+                                continue
+                            path = Path(raw)
+                            if (
+                                path.suffix.lower() == ".exe"
+                                and path.is_absolute()
+                                and not str(path).startswith("\\\\")
+                                and path.is_file()
+                            ):
                                 result[(path.stem, str(path))] = "exe"
                         except OSError:
                             continue
             except OSError:
                 continue
-    for item in win32com.client.Dispatch("Shell.Application").NameSpace("shell:AppsFolder").Items():
-        if "!" in item.Path:
-            result[(item.Name, item.Path)] = "packaged"
+    initialized = False
+    try:
+        pythoncom.CoInitialize()
+        initialized = True
+        folder = win32com.client.Dispatch("Shell.Application").NameSpace("shell:AppsFolder")
+        if folder is not None:
+            for item in folder.Items():
+                item_path = getattr(item, "Path", None)
+                if item_path and "!" in item_path:
+                    result[(item.Name, item_path)] = "packaged"
+    except (OSError, AttributeError, pywintypes.com_error):
+        pass
+    finally:
+        if initialized:
+            pythoncom.CoUninitialize()
+    with _CACHE_LOCK:
+        if _CACHE_GEN == gen:
+            _CACHE = (time.monotonic(), dict(result))
     return result
 
 
-def launch(entry):
-    kind = discover()[entry]
+def launch(entry, kind=None):
+    if kind is None:
+        kind = discover()[entry]
     os.startfile("shell:AppsFolder\\" + entry[1] if kind == "packaged" else entry[1])
 
 
@@ -50,6 +104,8 @@ def activate(binding):
     h = binding["hwnd"]
     if identity(h)[0] != binding:
         raise RuntimeError("App restarted")
+    if gui.IsIconic(h):
+        gui.ShowWindow(h, win32con.SW_RESTORE)
     if gui.GetForegroundWindow() != h:
         fg = gui.GetForegroundWindow()
         u = c.windll.user32
@@ -74,6 +130,22 @@ def activate(binding):
             return
         time.sleep(0.04)
     raise RuntimeError("Select the target window to continue")
+
+
+def window_state(binding, action):
+    h = binding["hwnd"]
+    if identity(h)[0] != binding:
+        raise RuntimeError("App restarted")
+    if action == "minimize":
+        gui.ShowWindow(h, win32con.SW_MINIMIZE)
+    elif action == "maximize":
+        gui.ShowWindow(h, win32con.SW_MAXIMIZE)
+    elif action == "restore":
+        gui.ShowWindow(h, win32con.SW_RESTORE)
+    elif action == "close":
+        gui.PostMessage(h, win32con.WM_CLOSE, 0, 0)
+    else:
+        raise ValueError(f"Unknown window action: {action}")
 
 
 def visible_bounds(h):

@@ -273,10 +273,35 @@ def api_error(provider, error):
     return prefix + "Check your Gemini key, model availability and request settings."
 
 
+_SENSITIVE_FIELD_RE = re.compile(
+    r"\b(password|passwd|passcode|pin|secret|token|api[_\s-]?key|credit\s*card|card\s*number|cvv|cvc|security\s*code|routing|account\s*number|iban|ssn|social\s*security|passkey|private\s*key|bearer|payment)\b",
+    re.IGNORECASE,
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(\b\d{3}-\d{2}-\d{4}\b|(?:\d[ -]?){13,19}|\b(?:sk-|AIza|ghp_|gho_|xox[baprs]-))",
+)
+
+
 def user_payload(goal, obs):
-    nodes = [
-        {k: n[k] for k in ("id", "role", "name", "rect", "focus")} for n in obs["nodes"] if n["id"]
-    ]
+    nodes = []
+    for n in obs["nodes"]:
+        if not n["id"]:
+            continue
+        entry = {k: n[k] for k in ("id", "role", "name", "rect", "focus")}
+        if "selected" in n:
+            entry["selected"] = n["selected"]
+        if "enabled" in n:
+            entry["enabled"] = n["enabled"]
+        val = n.get("value")
+        if isinstance(val, str) and val and not n.get("is_password") and not n.get("password"):
+            label = f"{n.get('name', '')} {n.get('aid', '')}"
+            if (
+                not _SENSITIVE_FIELD_RE.search(label)
+                and not _SENSITIVE_FIELD_RE.search(val)
+                and not _SECRET_VALUE_RE.search(val)
+            ):
+                entry["value"] = val[:200]
+        nodes.append(entry)
     return {"goal": goal, "controls": nodes, "region": obs["region"]}
 
 

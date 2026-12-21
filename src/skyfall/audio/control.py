@@ -1,18 +1,20 @@
+import ctypes
 import re
 import threading
 import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
+from skyfall.desktop import catalog
 from skyfall.desktop.catalog import activate, discover, launch
 from skyfall.desktop.overlay import exclude_from_capture
 from skyfall.desktop.store import directory, load, vault
 from skyfall.runtime.engine import Engine
 from skyfall.runtime.surface import Surface, gui, windows
 
-from .commands import SCROLL, command, confirmation, match, shortcut
+from .commands import SCROLL, command, confirmation, format_dictation, match, open_target, shortcut
 from .local import Speech
 
 NUMBERS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
@@ -21,6 +23,88 @@ CLICKS = (
     ("right click ", "right", 1),
     ("click ", "left", 1),
 )
+ACTIONABLE_ROLES = (50000, 50011, 50004, 50005, 50007, 50019)
+VOLUME_KEYS = {
+    "volume up": (0xAF, "Volume up"),
+    "volume down": (0xAE, "Volume down"),
+    "mute audio": (0xAD, "Audio mute toggled"),
+    "unmute audio": (0xAD, "Audio mute toggled"),
+}
+SENSITIVE_WORDS = ("password", "passkey", "security code", "credit card", "cvv", "secret", "token")
+
+
+def _windows(include_minimized=False):
+    if include_minimized and windows is not dict:
+        try:
+            return windows(include_minimized=True)
+        except TypeError:
+            return windows()
+    return windows()
+
+
+def _media_key(vk):
+    user32 = ctypes.windll.user32
+    user32.keybd_event(vk, 0, 0, 0)
+    user32.keybd_event(vk, 0, 2, 0)
+
+
+def _is_sensitive_node(node):
+    if node.get("password") or node.get("is_password"):
+        return True
+    label = (node.get("name", "") + " " + node.get("aid", "")).casefold()
+    return any(word in label for word in SENSITIVE_WORDS)
+
+
+def _collect_readable(nodes, *, actionable_only=False, limit=10):
+    seen = set()
+    items = []
+    for node in nodes:
+        if _is_sensitive_node(node):
+            continue
+        if actionable_only and node.get("role") not in ACTIONABLE_ROLES:
+            continue
+        name = " ".join(node.get("name", "").split())
+        if not name:
+            continue
+        key = name.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append(node)
+        if len(items) >= limit:
+            break
+    return items
+
+
+def _rank_controls(nodes, label):
+    q_norm = " ".join(label.split()).casefold()
+    q_clean = re.sub(r"[^a-z0-9]+", " ", label.casefold()).strip()
+    tiers = ([], [], [], [])
+    pattern = re.compile(r"\b" + re.escape(q_clean) + r"\b") if q_clean else None
+    for node in nodes:
+        raw_name = node.get("name", "")
+        if not raw_name:
+            continue
+        n_norm = " ".join(raw_name.split()).casefold()
+        n_clean = re.sub(r"[^a-z0-9]+", " ", raw_name.casefold()).strip()
+        if n_norm == q_norm:
+            tiers[0].append(node)
+        elif q_clean and n_clean == q_clean:
+            tiers[1].append(node)
+        elif pattern and node.get("role") in ACTIONABLE_ROLES:
+            if pattern.search(n_clean):
+                tiers[2].append(node)
+            elif q_clean in n_clean:
+                tiers[3].append(node)
+    for bucket in tiers:
+        if not bucket:
+            continue
+        if len(bucket) > 1:
+            actionable = [n for n in bucket if n.get("role") in ACTIONABLE_ROLES]
+            if actionable:
+                return actionable
+        return bucket
+    return []
 
 
 def _select_windows(bar, targets):
@@ -47,12 +131,21 @@ class Control(QObject):
         self.held.connect(self.handle_held)
         self.continuous = False
         self.pending = None
+        self._pending_prompt = ""
+        self._pending_extended = False
+        self._pending_created = 0.0
+        self._pending_callback = None
         self.held_target = None
         self.paused = False
         self.last = []
+        self.last_controls = []
         self.flows = []
         self.current = None
-        self.speech = Speech(self.received.emit, bar.done.emit, self.held.emit)
+        prefs = getattr(bar, "preferences", None)
+        initial_mode = prefs.value("micMode", "wake") if prefs is not None else "wake"
+        if initial_mode not in ("wake", "ptt", "muted"):
+            initial_mode = "wake"
+        self.speech = Speech(self.received.emit, bar.done.emit, self.held.emit, initial_mode)
 
     def ask(self, text, state):
         if self.pending:
@@ -105,33 +198,58 @@ class Control(QObject):
         lay.addLayout(actions)
         panel.show()
         exclude_from_capture(panel)
-        request = [state, panel, None, time.monotonic() + 30]
+        now = time.monotonic()
+        request = [state, panel, None, now + 30]
         self.pending = request
-        QTimer.singleShot(30000, lambda: self.answer(False) if self.pending is request else None)
+        self._pending_created = now
+        self._pending_extended = False
+        self._pending_callback = None
+        QTimer.singleShot(30000, lambda r=request: self._expire_pending(r))
         lines = text.splitlines()
         app_label = Path(lines[0]).stem if lines else "App"
         head_line = lines[2] if len(lines) > 2 else (lines[1] if len(lines) > 1 else "")
         head_line = " ".join(re.sub(r"[{}\[\]'\"]|·", " ", head_line).split())[:50]
+        self._pending_prompt = f"Approval needed, {app_label}, {head_line}, say confirm or cancel."
         self.speech.say(
-            f"Approval needed, {app_label}, {head_line}, say confirm or cancel.",
-            lambda timestamp: request.__setitem__(2, timestamp),
+            self._pending_prompt,
+            lambda timestamp, r=request: r.__setitem__(2, timestamp),
         )
+
+    def _expire_pending(self, request):
+        if self.pending is not request:
+            return
+        remaining = request[3] - time.monotonic()
+        if remaining > 0.05:
+            QTimer.singleShot(max(100, int(remaining * 1000)), lambda r=request: self._expire_pending(r))
+            return
+        self.answer(False)
 
     def answer(self, allow):
         if self.pending:
             state, panel, _, _ = self.pending
+            on_resolve = self._pending_callback
             self.pending = None
+            self._pending_prompt = ""
+            self._pending_extended = False
+            self._pending_created = 0.0
+            self._pending_callback = None
+            if hasattr(self.speech, "hush"):
+                self.speech.hush()
             panel.hide()
             panel.deleteLater()
             state[1] = allow
             state[0].set()
+            if on_resolve:
+                on_resolve(allow)
 
     def handle_held(self, text, confidence, started):
         try:
             if self.speech.mode != "muted":
                 self.handle(text, confidence, started, held=True)
         finally:
-            self.held_target = None
+            ptt_event = getattr(self.speech, "ptt_active", None)
+            if not (ptt_event and ptt_event.is_set()):
+                self.held_target = None
 
     def handle(self, text, confidence, started, *, held=False):
         try:
@@ -143,8 +261,8 @@ class Control(QObject):
                 else "Command unavailable. " + type(error).__name__
             )
 
-    def resolve(self, name):
-        items = windows()
+    def resolve(self, name, include_minimized=False):
+        items = _windows(include_minimized=include_minimized)
         name = digits(name)
         if name.startswith("window ") and name[7:].isdigit():
             i = int(name[7:]) - 1
@@ -170,14 +288,63 @@ class Control(QObject):
                 self.speech.say("Resumed")
             return
         if self.pending:
-            self.answer(confirmation(text, confidence, started, *self.pending[2:]))
-            if cmd not in ("stop", "cancel", "pause", "wait"):
+            pending_cmd = cmd or " ".join(text.lower().split())
+            if confirmation(pending_cmd, confidence, started, *self.pending[2:]):
+                self.answer(True)
                 return
+            if pending_cmd in ("cancel", "stop", "no", "reject"):
+                self.answer(False)
+                if pending_cmd in ("stop", "cancel"):
+                    bar.stop()
+                    self.continuous = False
+                    self.paused = False
+                    bar.finish("Stopped")
+                else:
+                    bar.finish("Cancelled")
+                return
+            if pending_cmd in ("pause", "wait"):
+                bar.status.setText("Approval still waiting. Say confirm or cancel.")
+                return
+            if pending_cmd in ("quiet", "stop talking"):
+                if hasattr(self.speech, "hush"):
+                    self.speech.hush()
+                bar.status.setText("Approval still waiting. Say confirm or cancel.")
+                return
+            if pending_cmd in ("repeat", "read details"):
+                request = self.pending
+                if not self._pending_extended:
+                    self._pending_extended = True
+                    new_expiry = min(self._pending_created + 60.0, time.monotonic() + 30.0)
+                    request[3] = new_expiry
+                    QTimer.singleShot(
+                        max(100, int((new_expiry - time.monotonic()) * 1000)),
+                        lambda r=request: self._expire_pending(r),
+                    )
+                if self._pending_prompt:
+                    cb = (
+                        (lambda timestamp, r=request: r.__setitem__(2, timestamp))
+                        if request[2] is None
+                        else None
+                    )
+                    self.speech.say(self._pending_prompt, cb)
+                bar.status.setText("Approval still waiting. Say confirm or cancel.")
+                return
+            if text.strip() or held:
+                bar.status.setText("Didn't catch confirm. Say confirm or cancel.")
+                self.speech.say("Didn't catch confirm. Say confirm or cancel.")
+            return
         if cmd in ("stop", "cancel"):
+            if hasattr(self.speech, "hush"):
+                self.speech.hush()
             bar.stop()
             self.continuous = False
             self.paused = False
             bar.finish("Stopped")
+            return
+        if cmd in ("quiet", "stop talking"):
+            if hasattr(self.speech, "hush"):
+                self.speech.hush()
+            bar.status.setText("Quiet")
             return
         if cmd in ("pause", "wait", "resume"):
             self.paused = cmd != "resume"
@@ -191,6 +358,40 @@ class Control(QObject):
         if not cmd or confidence < 0.65:
             if (held or cmd) and not bar.busy():
                 bar.status.setText("Didn't catch that. Hold to talk, say “help”, then release.")
+            return
+        if cmd == "repeat":
+            if not (hasattr(self.speech, "repeat") and self.speech.repeat()):
+                bar.status.setText("Nothing to repeat")
+            return
+        if cmd == "read status":
+            status_text = bar.status.text() if hasattr(bar.status, "text") else ""
+            self.speech.say(status_text or "No status")
+            return
+        if cmd == "read reply":
+            if hasattr(bar, "read_last_reply"):
+                reply = bar.read_last_reply()
+                if isinstance(reply, str) and reply.strip():
+                    self.speech.say(reply[:400])
+            else:
+                self.speech.say("No reply available")
+            return
+        if cmd in ("speak faster", "speak slower"):
+            delta = 1 if cmd == "speak faster" else -1
+            if hasattr(self.speech, "set_rate"):
+                rate = self.speech.set_rate(delta)
+                bar.finish(f"Speech speed {rate}")
+            else:
+                bar.status.setText("Speech speed control unavailable")
+            return
+        if cmd in VOLUME_KEYS:
+            vk, label = VOLUME_KEYS[cmd]
+            _media_key(vk)
+            bar.finish(label)
+            return
+        if cmd in ("go home", "close panel", "close menu"):
+            if hasattr(bar, "home"):
+                bar.home()
+            bar.finish("Home")
             return
         if cmd in ("show conversation", "hide conversation"):
             if cmd == "show conversation":
@@ -222,6 +423,41 @@ class Control(QObject):
                 bar.stop()
                 bar.finish("Stopped. Say undo again after checking the target.")
             return
+        if cmd == "clear draft":
+            if hasattr(bar, "goal"):
+                if hasattr(bar.goal, "clear"):
+                    bar.goal.clear()
+                else:
+                    bar.goal.setText("")
+            bar.finish("Draft cleared")
+            return
+        if cmd in ("send draft", "run draft"):
+            if hasattr(bar, "send_draft"):
+                bar.send_draft()
+            else:
+                raise RuntimeError("Send draft is unavailable")
+            return
+        if cmd in ("use run mode", "use guide mode", "use local mode"):
+            target_mode = {
+                "use run mode": "run",
+                "use guide mode": "guide",
+                "use local mode": "local",
+            }[cmd]
+            if hasattr(bar, "set_prompt_mode"):
+                bar.set_prompt_mode(target_mode)
+            elif hasattr(bar, "use_prompt"):
+                bar.use_prompt(target_mode)
+            bar.finish(f"Switched to {target_mode} mode")
+            return
+        if cmd.startswith(("ask ", "draft ")):
+            draft_text = cmd.split(" ", 1)[1].strip()
+            if not draft_text:
+                raise RuntimeError("Say what to ask or draft")
+            if hasattr(bar, "voice_draft"):
+                bar.voice_draft(draft_text)
+            else:
+                raise RuntimeError("Draft box unavailable")
+            return
         if cmd in ("practice", "open practice"):
             bar.open_practice()
             return
@@ -248,11 +484,20 @@ class Control(QObject):
             bar.finish(cmd)
             return
         if cmd == "list windows":
-            self.last = list(windows().values())
-            bar.finish(
-                ". ".join(f"{i + 1} {Path(a).stem}" for i, (_, a) in enumerate(self.last[:10]))
-                or "No windows"
-            )
+            self.last = list(_windows(include_minimized=True).values())
+            labels = []
+            for i, (b, a) in enumerate(self.last[:10]):
+                stem = Path(a).stem
+                title = " ".join(gui.GetWindowText(b["hwnd"]).split())
+                if title and title.casefold() != stem.casefold():
+                    short = title if len(title) <= 28 else title[:25].rstrip() + "..."
+                    entry = f"{i + 1} {stem} - {short}"
+                else:
+                    entry = f"{i + 1} {stem}"
+                if hasattr(gui, "IsIconic") and gui.IsIconic(b["hwnd"]):
+                    entry += " [minimized]"
+                labels.append(entry)
+            bar.finish(". ".join(labels) or "No windows")
             return
         if cmd == "list workflows":
             root = directory()
@@ -309,32 +554,126 @@ class Control(QObject):
                 bar.start("replay", steps, inputs)
             return
         if cmd.startswith("open "):
-            entries = discover()
-            ranked = sorted(entries, key=lambda k: {"link": 0, "packaged": 1, "exe": 2}[entries[k]])
-            unique = {}
-            for k in ranked:
-                unique.setdefault(k[0].casefold(), k)
-            key = match(cmd[5:], list(unique.items()))
-            launch(key)
+            target_name = open_target(cmd[5:])
+            if not target_name.strip():
+                raise RuntimeError("Name an app to open")
+            hint = "Try saying the full app name."
+
+            def _try_open(refresh=False):
+                entries = discover(refresh=True) if refresh else discover()
+                ranked = sorted(entries, key=lambda k: {"link": 0, "packaged": 1, "exe": 2}[entries[k]])
+                unique = {}
+                for k in ranked:
+                    unique.setdefault(k[0].casefold(), k)
+                key = match(target_name, list(unique.items()), hint=hint)
+                launch(key, entries[key])
+                return key
+
+            try:
+                key = _try_open(refresh=False)
+            except (RuntimeError, FileNotFoundError):
+                key = _try_open(refresh=True)
             bar.finish("Opening " + key[0])
             QTimer.singleShot(2400, bar.refresh)
             return
-        if cmd.startswith(("switch to ", "focus ")):
-            b, app = self.resolve(cmd.removeprefix("switch to ").removeprefix("focus "))
+        if cmd.startswith("switch to "):
+            b, app = self.resolve(cmd.removeprefix("switch to "), include_minimized=True)
+            state_fn = getattr(catalog, "window_state", None)
+            if state_fn and hasattr(gui, "IsIconic") and gui.IsIconic(b["hwnd"]):
+                state_fn(b, "restore")
             activate(b)
             self.current = b
             bar.finish("Focused " + Path(app).stem)
             return
+        if cmd.startswith("focus "):
+            target_label = cmd.removeprefix("focus ").strip()
+            try:
+                b, app = self.resolve(target_label, include_minimized=True)
+                state_fn = getattr(catalog, "window_state", None)
+                if state_fn and hasattr(gui, "IsIconic") and gui.IsIconic(b["hwnd"]):
+                    state_fn(b, "restore")
+                activate(b)
+                self.current = b
+                bar.finish("Focused " + Path(app).stem)
+                return
+            except RuntimeError:
+                if target_label.startswith("window "):
+                    raise
+        for win_action, past in (("minimize", "Minimized"), ("maximize", "Maximized"), ("restore", "Restored")):
+            if cmd == win_action or cmd.startswith(win_action + " "):
+                target_name = cmd[len(win_action) :].strip()
+                if target_name:
+                    b, app = self.resolve(target_name, include_minimized=(win_action == "restore"))
+                elif win_action == "restore" and isinstance(self.current, dict):
+                    all_wins = _windows(include_minimized=True)
+                    matched = all_wins.get(self.current["hwnd"])
+                    if not matched or matched[0] != self.current:
+                        raise RuntimeError("No target window to restore")
+                    b, app = matched
+                else:
+                    fg = gui.GetForegroundWindow()
+                    matched = _windows(include_minimized=(win_action == "restore")).get(fg)
+                    if not matched:
+                        raise RuntimeError("Name a window or switch to it first")
+                    b, app = matched
+                state_fn = getattr(catalog, "window_state", None)
+                if not state_fn:
+                    raise RuntimeError("Window state control unavailable")
+                state_fn(b, win_action)
+                self.current = b
+                bar.finish(f"{past} {Path(app).stem}")
+                return
+        if cmd == "close window" or cmd.startswith("close window "):
+            target_name = cmd.removeprefix("close window").strip()
+            if target_name:
+                b, app = self.resolve(target_name, include_minimized=True)
+            else:
+                fg = gui.GetForegroundWindow()
+                matched = _windows().get(fg)
+                if not matched:
+                    raise RuntimeError("Name a window or switch to it first")
+                b, app = matched
+            state_fn = getattr(catalog, "window_state", None)
+            if not state_fn:
+                raise RuntimeError("Window state control unavailable")
+            title = gui.GetWindowText(b["hwnd"])[:60]
+            state = [threading.Event(), False]
+            self.ask(f"{app}\n{title}\nClose window · close\n{{}}", state)
+            if self.pending and self.pending[0] is state:
+                def _on_close(allow, binding=b, exe=app, fn=state_fn):
+                    if not allow:
+                        bar.finish("Cancelled")
+                        return
+                    try:
+                        fn(binding, "close")
+                        bar.finish("Closed " + Path(exe).stem)
+                    except Exception as err:  # noqa: BLE001
+                        bar.finish(str(err) if type(err) == RuntimeError else "Could not close window")
+
+                self._pending_callback = _on_close
+            return
         if cmd == "quit skyfall":
-            QApplication.quit()
+            if typed:
+                bar.close()
+                return
+            state = [threading.Event(), False]
+            self.ask("Skyfall\nExit\nQuit Skyfall · close\n{}", state)
+            if self.pending and self.pending[0] is state:
+                self._pending_callback = lambda allow: bar.close() if allow else bar.finish("Cancelled")
             return
         jobs = []
         if cmd.startswith("tile "):
             for part in cmd[5:].split(" and "):
+                part = part.strip()
+                if " " not in part:
+                    raise RuntimeError("Say tile <window> left or right")
                 name, side = part.rsplit(" ", 1)
+                if side not in ("left", "right"):
+                    raise RuntimeError("Say tile <window> left or right")
                 b, app = self.resolve(name)
                 jobs.append((b, "tile", {"side": side}))
         else:
+            explicit = held or ptt or bool(command(text))
             if typed:
                 scope = bar.selected()
                 if len(scope) != 1:
@@ -346,23 +685,82 @@ class Control(QObject):
                 target = live.get(foreground)
                 if held and self.held_target:
                     expected = self.held_target
-                    self.held_target = None
+                    ptt_event = getattr(self.speech, "ptt_active", None)
+                    if not (ptt_event and ptt_event.is_set()):
+                        self.held_target = None
                     if (foreground not in (int(bar.winId()), expected[0]["hwnd"])
                             or live.get(expected[0]["hwnd"]) != expected):
                         raise RuntimeError("Target changed. Choose the app and try again.")
                     target = expected
-                explicit = held or ptt or bool(command(text))
+                try:
+                    is_shortcut = bool(shortcut(target[1] if target else "", cmd))
+                except RuntimeError:
+                    is_shortcut = False
                 if (explicit and not cmd.startswith(("model task ", "cloud task ", "cloud guide ", "guide ",
-                                                     "type ", "use secret ", "press ", *(c[0] for c in CLICKS)))
+                                                     "type ", "dictate ", "use secret ", "press ",
+                                                     "focus ", "select ", "read screen", "read focused",
+                                                     "list controls", *(c[0] for c in CLICKS)))
                         and " then " not in cmd and cmd not in SCROLL
-                        and not shortcut(target[1] if target else "", cmd)):
+                        and not is_shortcut):
                     bar.voice_draft(cmd)
                     return
-                if held and not target and foreground == int(bar.winId()):
-                    raise RuntimeError("Select one app before using Hold to talk.")
+                if not target:
+                    if self.continuous and not explicit:
+                        return
+                    if held and foreground == int(bar.winId()):
+                        raise RuntimeError("Select one app before using Hold to talk.")
+                    raise RuntimeError("Switch to the target application first")
             if not target:
                 raise RuntimeError("Switch to the target application first")
             b, app = target
+            if cmd in ("read screen", "read focused", "list controls"):
+                bar.status.setText("Reading screen…")
+                bar.surface = Surface()
+                bar.engine = None
+                bar.task_mode = "local"
+
+                def read_work():
+                    try:
+                        with bar.surface as surface:
+                            engine = Engine(surface, [b], bar.approve)
+                            engine.origin = "user"
+                            bar.engine = engine
+                            obs = engine.observe(b)
+                        nodes = obs.get("nodes", [])
+                        if cmd == "read focused":
+                            focused = [n for n in nodes if n.get("focus")]
+                            if not focused:
+                                msg = "No focused control"
+                            elif any(_is_sensitive_node(n) for n in focused):
+                                msg = "Password field hidden"
+                            else:
+                                names = [n["name"].strip()[:120] for n in focused if n.get("name", "").strip()]
+                                msg = "Focused: " + (", ".join(names) if names else "unlabeled control")
+                        elif cmd == "list controls":
+                            listed = _collect_readable(nodes, actionable_only=True, limit=10)
+                            if not listed:
+                                listed = _collect_readable(nodes, actionable_only=False, limit=10)
+                            self.last_controls = [n.copy() for n in listed]
+                            msg = (
+                                ". ".join(f"{i + 1} {n['name'].strip()[:30]}" for i, n in enumerate(listed))
+                                or "No controls found"
+                            )
+                        else:
+                            visible = _collect_readable(nodes, actionable_only=False, limit=12)
+                            msg = (
+                                f"{Path(app).stem}: " + ", ".join(n["name"].strip()[:40] for n in visible)
+                                if visible
+                                else f"{Path(app).stem}: no readable text"
+                            )
+                        bar.done.emit(msg[:280])
+                    except Exception as error:  # noqa: BLE001
+                        bar.done.emit(
+                            str(error) if type(error) == RuntimeError else "Stopped. " + type(error).__name__
+                        )
+
+                bar.worker = threading.Thread(target=read_work, daemon=True)
+                bar.worker.start()
+                return
             if cmd.startswith(("model task ", "cloud task ", "cloud guide ", "guide ")):
                 mode = "run" if cmd.startswith(("cloud task ","model task ")) else "guide"
                 goal = (
@@ -386,13 +784,36 @@ class Control(QObject):
             if cmd.startswith("type "):
                 value = re.split(r"\btype\s+", text.strip(), maxsplit=1, flags=re.IGNORECASE)[-1] if typed else cmd[5:]
                 jobs.append((b, "set_text", {"text": value}))
+            elif cmd.startswith("dictate "):
+                raw = (
+                    re.split(r"\bdictate\s+", text.strip(), maxsplit=1, flags=re.IGNORECASE)[-1]
+                    if typed
+                    else cmd[8:]
+                )
+                value = format_dictation(raw)
+                if not value:
+                    raise RuntimeError("Say text to dictate")
+                jobs.append((b, "set_text", {"text": value}))
             elif cmd.startswith("use secret "):
                 jobs.append((b, "secret", {"ref": cmd[11:]}))
+            elif cmd.startswith("focus "):
+                label = cmd[6:].strip()
+                if not label:
+                    raise RuntimeError("Name a control to focus")
+                jobs.append((b, "focus_label", {"label": label}))
+            elif cmd.startswith("select "):
+                label = cmd[7:].strip()
+                if not label:
+                    raise RuntimeError("Name a control to select")
+                jobs.append((b, "select_label", {"label": label}))
             else:
                 for prefix, button, count in CLICKS:
                     if cmd.startswith(prefix):
+                        label = cmd[len(prefix) :].strip()
+                        if not label:
+                            raise RuntimeError("Name a control to click")
                         jobs.append(
-                            (b, "label", {"label": cmd[len(prefix) :].strip(), "button": button, "count": count})
+                            (b, "label", {"label": label, "button": button, "count": count})
                         )
                         break
                 else:
@@ -401,16 +822,22 @@ class Control(QObject):
                             dx, dy = SCROLL[phrase]
                             jobs.append((b, "scroll", {"dx": dx, "dy": dy}))
                             continue
-                        chord = shortcut(app, phrase)
+                        try:
+                            chord = shortcut(app, phrase)
+                        except RuntimeError:
+                            if self.continuous and not explicit and not typed:
+                                return
+                            raise
                         if not chord:
+                            if self.continuous and not explicit and not typed:
+                                return
                             raise RuntimeError("No matching offline command. Say Skyfall help or choose Run for an AI task.")
                         jobs.append((b, "shortcut", {"chord": chord}))
         if not 1 <= len(jobs) <= 16:
             raise RuntimeError("Too many steps")
-        bar.status.setText(
-            "Heard · " + ("private input" if cmd.startswith(("type ", "use secret ")) else cmd)
-        )
-        if not cmd.startswith(("type ", "use secret ")):
+        private_cmd = cmd.startswith(("type ", "dictate ", "use secret "))
+        bar.status.setText("Heard · " + ("private input" if private_cmd else cmd))
+        if not private_cmd:
             self.speech.say("Heard " + cmd)
         bar.surface = Surface()
         bar.engine = None
@@ -420,6 +847,7 @@ class Control(QObject):
             try:
                 with bar.surface as surface:
                     engine = Engine(surface, [b for b, _, _ in jobs], bar.approve)
+                    engine.origin = "user"
                     if hasattr(bar, "indicated"):
                         engine.indicate = bar.indicated.emit
                     bar.engine = engine
@@ -428,16 +856,42 @@ class Control(QObject):
                             raise RuntimeError("Paused. Repeat after resume.")
                         obs = engine.observe(b)
                         secret = op == "secret"
-                        if op == "label":
-                            hits = [
-                                n
-                                for n in obs["nodes"]
-                                if " ".join(n["name"].split()).casefold() == args["label"]
-                            ]
-                            if len(hits) != 1:
-                                raise RuntimeError("No unique label")
-                            n = hits[0]
-                            if n["role"] == 50000 and args["button"] == "left" and args["count"] == 1:
+                        if op in ("label", "focus_label", "select_label"):
+                            nodes = obs["nodes"]
+                            label = args["label"]
+                            num_str = digits(label)
+                            if op == "label" and num_str.isdigit():
+                                idx = int(num_str) - 1
+                                if not 0 <= idx < len(self.last_controls):
+                                    raise RuntimeError("Say list controls first")
+                                saved = self.last_controls[idx]
+                                exact_id = [
+                                    n for n in nodes
+                                    if n.get("id") == saved.get("id")
+                                    and n.get("name") == saved.get("name")
+                                    and n.get("role") == saved.get("role")
+                                    and n.get("aid") == saved.get("aid")
+                                ]
+                                if len(exact_id) != 1:
+                                    raise RuntimeError("Control changed. Say list controls again.")
+                                n = exact_id[0]
+                            else:
+                                candidates = nodes if op == "label" else [n for n in nodes if n.get("id")]
+                                hits = _rank_controls(candidates, label)
+                                if not hits:
+                                    raise RuntimeError("No matching control")
+                                if len(hits) != 1:
+                                    self.last_controls = [h.copy() for h in hits[:10]]
+                                    choices = ", ".join(
+                                        f"{i + 1} {h['name'].strip()[:25]}" for i, h in enumerate(hits[:5])
+                                    )
+                                    raise RuntimeError(f"Multiple matches: {choices}. Say click <number>.")
+                                n = hits[0]
+                            if op == "focus_label":
+                                op, args = "focus", {"id": n["id"]}
+                            elif op == "select_label":
+                                op, args = "select", {"id": n["id"]}
+                            elif n["role"] in (50000, 50011) and args["button"] == "left" and args["count"] == 1:
                                 op, args = "invoke", {"id": n["id"]}
                             else:
                                 x, y, w, h = n["rect"]

@@ -14,6 +14,10 @@ from .policy import decide
 from .surface import excluded, gui, identity
 
 SPATIAL = {"click", "hover", "drag", "scroll"}
+_EXPLORER_MUTATING_CHORDS = {"delete", "shift+delete", "backspace", "ctrl+x", "ctrl+v", "f2"}
+_EXPLORER_MUTATING_LABEL_RE = re.compile(
+    r"\b(delete|remove|rename|replace|overwrite|cut|paste)\b", re.IGNORECASE
+)
 
 
 class Replan(RuntimeError):
@@ -122,27 +126,50 @@ def locate(obs, op, args):
     }, [x, y, a, b, int(args.get("button") == "right"), args.get("count", 1)]
 
 
-def explorer_identity(binding,nodes):
+def explorer_identity(binding, nodes):
     # Resolve only visible, local Explorer items. Keep file IDs inside the process.
     import pythoncom
+    import pywintypes
     import win32com.client
-    pythoncom.CoInitialize()
+
+    initialized = False
     try:
-        matches=[w for w in win32com.client.Dispatch("Shell.Application").Windows() if int(w.HWND)==binding["hwnd"]]
-        if len(matches)!=1:raise RuntimeError("Cannot bind Explorer folder")
-        folder=matches[0].Document.Folder
-        base=Path(folder.Self.Path)
-        if not base.is_absolute() or str(base).startswith("\\\\"):raise RuntimeError("Unsupported folder")
-        visible={n["name"] for n in nodes if n["role"]==50007}
-        result={}
+        try:
+            pythoncom.CoInitialize()
+            initialized = True
+            matches = [
+                w
+                for w in win32com.client.Dispatch("Shell.Application").Windows()
+                if int(w.HWND) == binding["hwnd"]
+            ]
+            if len(matches) != 1:
+                # Windows 11 tabbed Explorer shares one top-level HWND across tabs.
+                return None
+            folder = matches[0].Document.Folder
+            raw_path = str(folder.Self.Path or "")
+        except (AttributeError, TypeError, ValueError, pywintypes.com_error):
+            return None
+        if not raw_path or raw_path.startswith(("::", "\\\\")):
+            return None
+        base = Path(raw_path)
+        try:
+            if not base.is_absolute() or str(base).startswith("\\\\") or not base.is_dir():
+                return None
+        except OSError:
+            return None
+        visible = {n["name"] for n in nodes if n["role"] == 50007}
+        result = {}
         for item in folder.Items():
             if item.Name in visible:
-                path=Path(item.Path)
-                if path.parent!=base:raise RuntimeError("File outside bound folder")
-                st=path.lstat()
-                result[str(path)]=(st.st_dev,st.st_ino,st.st_ctime_ns,st.st_size)
+                path = Path(item.Path)
+                if path.parent != base:
+                    raise RuntimeError("File outside bound folder")
+                st = path.lstat()
+                result[str(path)] = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size)
         return result
-    finally:pythoncom.CoUninitialize()
+    finally:
+        if initialized:
+            pythoncom.CoUninitialize()
 
 class Engine:
     def __init__(self, surface, scope, approve, planner=None):
@@ -152,6 +179,7 @@ class Engine:
             raise RuntimeError("Invalid or excluded scope")
         self.approve = approve
         self.planner = planner
+        self.origin = "planner"
         self.private = False
         self.owners={}
         self.steering = Steering()
@@ -194,8 +222,19 @@ class Engine:
         point = None
         if op in SPATIAL:
             node, point = locate(obs, op, args)
-        if "files" in obs and explorer_identity(b,obs["nodes"])!=obs["files"]:raise RuntimeError("File identity changed")
-        decision = decide(app, op, args, node, secret)
+        if "files" in obs and explorer_identity(b, obs["nodes"]) != obs["files"]:
+            raise RuntimeError("File identity changed")
+        if "files" in obs and obs["files"] is None and (
+            op == "drag"
+            or (op in ("shortcut", "hold") and args.get("chord", "").casefold() in _EXPLORER_MUTATING_CHORDS)
+            or (op in ("invoke", "click") and _EXPLORER_MUTATING_LABEL_RE.search((node or {}).get("name", "")))
+        ):
+            raise RuntimeError("Cannot verify file identity in this Explorer view")
+        decision = (
+            decide(app, op, args, node, secret, origin=self.origin)
+            if self.origin != "planner"
+            else decide(app, op, args, node, secret)
+        )
         context = " ".join(
             n["name"]
             for n in obs["nodes"]
@@ -298,7 +337,7 @@ class Engine:
         try:
             post = verify(self.surface, b, obs, node, op)
             if op in ("invoke", "shortcut") and (
-                args.get("chord", "").casefold() in ("ctrl+shift+s", "ctrl+m", "f12")
+                args.get("chord", "").casefold() in ("ctrl+shift+s", "ctrl+m", "f12", "ctrl+o")
                 or any(k in (node.get("name") or "").casefold() for k in ("save as", "export"))
             ):
                 for _ in range(12):
@@ -323,7 +362,8 @@ class Engine:
             return None
         if gui.GetWindow(h, 4) == b["hwnd"] and (
             gui.GetClassName(h) == "#32770"
-            or gui.GetWindowText(h).casefold() in {"export media", "save as", "export"}
+            or gui.GetWindowText(h).casefold()
+            in {"export media", "save as", "export", "open", "save", "select folder", "browse"}
         ):
             self.scope[h] = (next_binding, path)
             self.targets[len(self.targets) + 1] = next_binding

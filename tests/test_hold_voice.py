@@ -8,14 +8,38 @@ from skyfall.audio import local
 
 
 def test_spoken_aliases_stay_narrow():
-    from skyfall.audio.commands import command, shortcut
+    from skyfall.audio.commands import command, open_target, shortcut
 
     assert command("sky falls show conversation") == "show conversation"
     assert command("sky falls type test") == ""
     assert command("sky falls confirm") == ""
+    assert command("sky follow been you tube") == "open you tube"
+    assert command("sky follow and telegram") == "open telegram"
+    assert command("sky follow been ") == ""
+    assert open_target("what's up") == "whatsapp"
+    assert open_target("what's app") == "what's app"
     assert command("sky fall type control us") == "type control us"
     assert shortcut("sample.exe", command("sky fall press control us")) == "Ctrl+S"
     assert command("press control us") == ""
+
+
+def test_open_phrase_confidence_stays_strict_for_other_commands():
+    assert local.phrase_confidence({"text": "confirm", "result": [{"conf": 1.0}, {"conf": 0.5}]}) == 0.5
+    assert local.phrase_confidence({"text": "sky fall type test", "result": [{"conf": 1.0}, {"conf": 0.5}]}) == 0.5
+    open_words = [{"conf": 0.82}, {"conf": 0.56}, {"conf": 0.56}, {"conf": 1.0}, {"conf": 1.0}]
+    assert local.phrase_confidence({"text": "sky follow been what's up", "result": open_words}) >= 0.78
+    low_words = [{"conf": 0.82}, {"conf": 0.30}, {"conf": 0.90}, {"conf": 1.0}]
+    assert local.phrase_confidence({"text": "sky fall open telegram", "result": low_words}) == 0.30
+
+
+def test_catalog_cache_and_explicit_kind(monkeypatch):
+    from skyfall.desktop import catalog
+
+    started = []
+    monkeypatch.setattr(catalog.os, "startfile", started.append)
+    monkeypatch.setattr(catalog, "discover", Mock(side_effect=AssertionError("should not re-scan")))
+    catalog.launch(("WhatsApp", "5319275A.WhatsAppDesktop!App"), "packaged")
+    assert started == ["shell:AppsFolder\\5319275A.WhatsAppDesktop!App"]
 
 
 def test_mic_trial_is_local_and_does_not_authorize_commands(monkeypatch):

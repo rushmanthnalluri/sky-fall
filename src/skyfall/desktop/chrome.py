@@ -7,6 +7,11 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QFrame, QLabel, QPushButton, QTextEdit
 
+try:
+    from PySide6.QtGui import QAccessible, QAccessibleValueChangeEvent
+except ImportError:
+    QAccessible = QAccessibleValueChangeEvent = None
+
 PATHS = {
     "more": "M5 12h.7m6 0h.7m6 0h.7",
     "back": "M20 12H4m7-7-7 7 7 7",
@@ -140,5 +145,10 @@ class Status(QLabel):
             self.style().unpolish(self)
             self.style().polish(self)
         super().setText(text)
+        if QAccessible is not None and QAccessibleValueChangeEvent is not None:
+            try:
+                QAccessible.updateAccessibility(QAccessibleValueChangeEvent(self, text))
+            except (TypeError, RuntimeError):
+                pass
         self.changed.emit(text)
 

@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -42,11 +43,11 @@ def excluded(app):
     }
 
 
-def windows():
+def windows(include_minimized=False):
     result = {}
 
     def visit(h, _):
-        if gui.IsWindowVisible(h) and gui.GetWindowText(h) and not gui.IsIconic(h):
+        if gui.IsWindowVisible(h) and gui.GetWindowText(h) and (include_minimized or not gui.IsIconic(h)):
             try:
                 binding, app = identity(h)
                 if binding["pid"] != os.getpid() and not excluded(app):
@@ -116,10 +117,20 @@ class Surface:
         threading.Thread(target=self.watch, daemon=True).start()
 
     def watch(self):
+        last_esc = None
+        was_down = False
         while not self.cancelled.wait(0.025):
-            if c.windll.user32.GetAsyncKeyState(27) & 0x8000 or self.child.poll() is not None:
+            if self.child.poll() is not None:
                 self.close()
                 break
+            down = bool(c.windll.user32.GetAsyncKeyState(27) & 0x8000)
+            if down and not was_down:
+                now = time.monotonic()
+                if last_esc is not None and now - last_esc <= 0.6:
+                    self.close()
+                    break
+                last_esc = now
+            was_down = down
 
     def mouse_moved(self):
         return self.movement is not None and win32event.WaitForSingleObject(self.movement, 0) == 0
