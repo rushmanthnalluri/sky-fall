@@ -41,7 +41,7 @@ from skyfall.workflows.recorder import Recorder
 from skyfall.workflows.steps import record
 
 from .annotations import Annotations
-from .catalog import discover, launch
+from .catalog import activate, discover, launch
 from .chrome import Disclosure, Status, action, icon, status_dot
 from .compact import Compact
 from .orb import LevelMeter, OrbWidget, render_orb_icon
@@ -1347,6 +1347,8 @@ class Bar(QWidget):
             hint = f"Key ready — allow sharing below and click Use {SHORT_NAMES.get(name, name)}."
         else:
             hint = f"Paste your {PRESETS[name][3]} API key to get started."
+        if name == "NVIDIA" and not controls:
+            hint += " Tip: enable Exclude screenshots under Advanced if NVIDIA returns HTTP 503."
         if name in PRESETS:
             self.vendor.setItemText(
                 self.vendor.currentIndex(),
@@ -1848,43 +1850,64 @@ class Bar(QWidget):
             audit = new_run(model, "Desktop task" if mode == "run" else "Desktop guide")
 
         def work():
+            was_cancelled = False
             try:
+                if mode == "run" and gui.GetForegroundWindow() != scope[0][0]["hwnd"]:
+                    with contextlib.suppress(RuntimeError, OSError, pywintypes.error):
+                        activate(scope[0][0])
                 with self.surface as s:
-                    engine = Engine(s, [b for b, _ in scope], self.approve, planner)
-                    engine.action_delay = delay
-                    if audit:
-                        engine.audit = lambda op, decision, result: event(audit, op, decision, result)
-                    if reviewed:
-                        engine.review = self.review_frame
-                    engine.progress = self.progress.emit
-                    engine.annotate = self.annotate
-                    engine.indicate = self.indicated.emit
-                    self.engine = engine
-                    if mode == "replay":
-                        msg = engine.replay(steps, inputs)
-                    elif mode in ("left", "right"):
-                        b = scope[0][0]
-                        engine.perform(b, engine.observe(b), "tile", {"side": mode})
-                        if self.steps is not None:
-                            self.steps.append(
-                                record(engine.scope[b["hwnd"]][1], "tile", {"side": mode}, None, [])
+                    try:
+                        engine = Engine(s, [b for b, _ in scope], self.approve, planner)
+                        engine.action_delay = delay
+                        if audit:
+                            engine.audit = lambda op, decision, result: event(audit, op, decision, result)
+                        if reviewed:
+                            engine.review = self.review_frame
+                        engine.progress = self.progress.emit
+                        engine.annotate = self.annotate
+                        engine.indicate = self.indicated.emit
+                        self.engine = engine
+                        if mode == "replay":
+                            msg = engine.replay(steps, inputs)
+                        elif mode in ("left", "right"):
+                            b = scope[0][0]
+                            engine.perform(b, engine.observe(b), "tile", {"side": mode})
+                            if self.steps is not None:
+                                self.steps.append(
+                                    record(engine.scope[b["hwnd"]][1], "tile", {"side": mode}, None, [])
+                                )
+                            msg = "Window positioned"
+                        else:
+                            msg = engine.run(
+                                scope[0][0], goal, self.showGuide.emit if mode == "guide" else None, self.steps
                             )
-                        msg = "Window positioned"
-                    else:
-                        msg = engine.run(
-                            scope[0][0], goal, self.showGuide.emit if mode == "guide" else None, self.steps
-                        )
+                    except Exception:
+                        was_cancelled = s.cancelled.is_set()
+                        raise
                 if audit:
                     audit["stop"] = "Guide shown" if mode == "guide" else "Planner finished · Check result"
                 self.done.emit(msg or "Guide shown")
             except Exception as exc:  # noqa: BLE001 -- UI boundary hides provider and OS data
+                reason = str(exc) if type(exc) == RuntimeError else "Stopped · " + type(exc).__name__
                 if audit:
-                    audit["stop"] = "Cancelled" if self.surface.cancelled.is_set() else "Stopped · Check result"
-                    for reason in ("Step limit reached", "Two-minute limit reached", "Sharing declined or expired",
-                                   "Approval denied or expired", "Approval invalidated", "Planner stopped", "no change"):
-                        if str(exc) == reason:
-                            audit["stop"] = reason
-                self.done.emit(str(exc) if type(exc) == RuntimeError else "Stopped · " + type(exc).__name__)
+                    if was_cancelled or reason == "Stopped":
+                        stop_text = "Cancelled"
+                    elif reason in (
+                        "Step limit reached",
+                        "Two-minute limit reached",
+                        "Sharing declined or expired",
+                        "Approval denied or expired",
+                        "Approval invalidated",
+                        "Planner stopped",
+                        "no change",
+                    ):
+                        stop_text = reason
+                    else:
+                        stop_text = reason[:140]
+                    audit["stop"] = stop_text
+                    if audit["steps"] and audit["steps"][-1]["verification"] == "Pending":
+                        audit["steps"][-1]["verification"] = stop_text
+                self.done.emit(reason)
             finally:
                 if audit:
                     self.recorded.emit(audit)

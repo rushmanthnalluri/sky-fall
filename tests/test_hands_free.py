@@ -327,3 +327,90 @@ def test_catalog_window_state_validates_binding(monkeypatch):
     with pytest.raises(RuntimeError, match="restarted"):
         catalog.window_state({"hwnd": 10, "pid": 1}, "minimize")
     assert hasattr(engine.Engine, "__init__")
+
+
+def test_run_records_real_error_instead_of_cancelled(monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    binding = {"hwnd": 101}
+    target = (binding, "Notepad.exe")
+    speech = _fake_speech()
+    recorded = []
+    monkeypatch.setattr(control, "Speech", lambda *args: speech)
+    monkeypatch.setattr(window, "windows", lambda: {101: target})
+    monkeypatch.setattr(window, "activate", lambda *args: None)
+    monkeypatch.setattr(window.gui, "GetForegroundWindow", lambda: 101)
+    monkeypatch.setattr(window.gui, "GetWindowText", lambda _: "Draft")
+    monkeypatch.setattr(window.Bar, "_track_active", lambda self: None)
+    monkeypatch.setattr(window, "guard", lambda _: None)
+    monkeypatch.setattr(engine, "guard", lambda _: None)
+    monkeypatch.setattr(engine, "identity", lambda _: target)
+    monkeypatch.setattr(engine, "excluded", lambda _: False)
+
+    helper = Mock(cancelled=threading.Event(), movement=None, nonce="n", seq=1)
+    helper.__enter__ = Mock(return_value=helper)
+    helper.__exit__ = Mock(side_effect=lambda *a: helper.cancelled.set() or False)
+    helper.close.side_effect = helper.cancelled.set
+    helper.mouse_moved.return_value = False
+    monkeypatch.setattr(window, "Surface", lambda **kwargs: helper)
+    monkeypatch.setattr(
+        engine.Engine,
+        "observe",
+        lambda *args: {"region": [0, 0, 200, 100], "nodes": [], "image": b"img"},
+    )
+    monkeypatch.setattr(
+        window.Planner,
+        "choose",
+        Mock(side_effect=RuntimeError("NVIDIA image screening is temporarily unavailable.")),
+    )
+
+    bar = window.Bar()
+    bar.recorded.connect(recorded.append)
+    try:
+        bar.setAttribute(Qt.WA_DontShowOnScreen)
+        bar.show()
+        bar.vendor.setCurrentIndex(bar.vendor.findData("NVIDIA"))
+        bar.cloud.setChecked(True)
+        bar.goal.setText("Type hello")
+        bar.start("run")
+        bar.worker.join(timeout=3)
+        app.processEvents()
+        assert recorded
+        assert recorded[0]["stop"] == "NVIDIA image screening is temporarily unavailable."
+        assert recorded[0]["stop"] != "Cancelled"
+    finally:
+        bar.close()
+        app.processEvents()
+
+
+def test_engine_recovers_once_from_unsupported_unfocused_edit(monkeypatch):
+    binding = {"hwnd": 7, "pid": 1, "started": 1}
+    target = (binding, "telegram.exe")
+    monkeypatch.setattr(engine, "guard", lambda _: None)
+    monkeypatch.setattr(engine, "identity", lambda _: target)
+    monkeypatch.setattr(engine, "excluded", lambda _: False)
+    obs = {
+        "region": [0, 0, 400, 200],
+        "image": b"img",
+        "nodes": [{"id": 1, "role": 50004, "name": "Message", "aid": "", "rect": [0, 0, 100, 30], "focus": False}],
+        "binding": binding,
+        "session": "s",
+        "seq": 1,
+        "context": 1,
+        "stamp": 1,
+    }
+    surface = Mock(cancelled=threading.Event(), movement=None, nonce="s", seq=1)
+    surface.mouse_moved.return_value = False
+    calls = iter([("set_text", {"id": 1, "text": "hi"}), ("finish", {})])
+    seen_history = []
+
+    def choose(task, _obs):
+        seen_history.append(list(task["progress"]))
+        return next(calls)
+
+    eng = engine.Engine(surface, [binding], lambda _: True, Mock(choose=choose))
+    eng.observe = lambda b: obs
+    eng.perform = Mock(side_effect=RuntimeError("unsupported"))
+    result = eng.run(binding, "say hi")
+    assert "finished" in result.lower()
+    assert seen_history[1] == [["set_text", "not dispatched", "unsupported"]]
+

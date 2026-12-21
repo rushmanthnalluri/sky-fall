@@ -521,7 +521,7 @@ class Engine:
             except RuntimeError as error:
                 if self.review:
                     raise
-                if str(error) not in ("stale", "no change") or consecutive >= 1:
+                if str(error) not in ("stale", "no change", "unsupported") or consecutive >= 1:
                     raise
                 consecutive += 1
                 step += 1
