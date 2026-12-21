@@ -2,6 +2,7 @@ import re
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from skyfall.desktop.catalog import activate, tile
@@ -9,7 +10,7 @@ from skyfall.desktop.store import vault
 from skyfall.desktop.verify import guard, verify
 from skyfall.workflows.steps import record, resolve
 
-from .planner import ANNOTATIONS, validate
+from .planner import ANNOTATIONS, ImageScreeningUnavailable, validate
 from .policy import decide
 from .surface import excluded, gui, identity
 
@@ -22,6 +23,15 @@ _EXPLORER_MUTATING_LABEL_RE = re.compile(
 
 class Replan(RuntimeError):
     """The proposed action was superseded before dispatch."""
+
+
+@dataclass(frozen=True)
+class LastEdit:
+    binding: dict
+    context: int
+    control: int
+    text: str = field(repr=False)
+    verified: bool
 
 
 class Steering:
@@ -208,6 +218,42 @@ class Engine:
         guard(b)
         return obs
 
+    @staticmethod
+    def _same_editor(obs, fresh, node):
+        # Tree indexes are volatile. Require a unique editor in the same native context.
+        hits = [
+            n for n in fresh["nodes"]
+            if n["id"] and all(n[k] == node[k] for k in ("name", "aid", "role", "rect", "focus"))
+        ]
+        if fresh["context"] != obs["context"] or len(hits) != 1:
+            raise RuntimeError("Document or editor changed before typing")
+        return hits[0]
+
+    def _check_approval(self, b, obs, node, point, expires):
+        # A blinking caret can change the JPEG. Wait briefly for the exact approved
+        # frame to recur, never accepting a pixel tolerance or a changed target.
+        blinking = any(n["role"] in (50004, 50030) and n.get("focus") for n in obs["nodes"])
+        settle = min(expires, time.monotonic() + 0.9)
+        while True:
+            self.check_dispatch()
+            guard(b)
+            after = self.observe(b)
+            if time.monotonic() >= expires:
+                raise RuntimeError("Approval denied or expired")
+            if (
+                after.get("files") != obs.get("files")
+                or any(after[k] != obs[k] for k in ("stamp", "context", "region"))
+                or ((point or self.review) and after["nodes"] != obs["nodes"])
+                or (not point and node and node not in after["nodes"])
+            ):
+                raise RuntimeError("Approval invalidated")
+            if not (point or self.review) or after["image"] == obs["image"]:
+                return
+            if not blinking or time.monotonic() >= settle:
+                raise RuntimeError("Approval invalidated")
+            if self.surface.cancelled.wait(0.08):
+                raise RuntimeError("Stopped")
+
     def perform(self, b, obs, op, args, secret=False):
         guard(b)
         if (
@@ -255,18 +301,10 @@ class Engine:
                 raise RuntimeError("Finish this protected action manually.")
             decision = "confirm"
         if op == "set_text" and decision == "allow" and not secret:
-            # Do not reuse volatile tree indexes after network latency. Require one identical
-            # editor in the same native document context, then consume its fresh grant.
             fresh = self.surface.ask(b)
             guard(b)
-            hits = [
-                n
-                for n in fresh["nodes"]
-                if n["id"] and all(n[k] == node[k] for k in ("name", "aid", "role", "rect", "focus"))
-            ]
-            if fresh["context"] != obs["context"] or len(hits) != 1:
-                raise RuntimeError("Document or editor changed before typing")
-            obs, node = fresh, hits[0]
+            node = self._same_editor(obs, fresh, node)
+            obs = fresh
         if decision == "confirm":
             start = time.monotonic()
             target_label = node["name"] if node else "Window"
@@ -289,16 +327,7 @@ class Engine:
                     self.audit(op, "Approved once" if approved else "Rejected or expired", "Pending" if approved else "No input")
                 if not approved:
                     raise RuntimeError("Approval denied or expired")
-            self.steering.check()
-            guard(b)
-            after = self.observe(b)
-            if (
-                after.get("files")!=obs.get("files") or after["stamp"] != obs["stamp"]
-                or ((point or self.review) and after["image"] != obs["image"])
-                or (self.review and after["region"] != obs["region"])
-                or (not point and node and not any(n["id"] == node["id"] and n == node for n in after["nodes"]))
-            ):
-                raise RuntimeError("Approval invalidated")
+            self._check_approval(b, obs, node, point, start + 30)
         if self.surface.cancelled.is_set():
             raise RuntimeError("Stopped")
         guard(b)
@@ -315,7 +344,7 @@ class Engine:
         if point:
             self.surface.ask(b, op, point=point)
         else:
-            self.surface.ask(
+            result = self.surface.ask(
                 b,
                 "shortcut" if op == "hold" else op,
                 id=node["id"],
@@ -336,6 +365,8 @@ class Engine:
             return None
         try:
             post = verify(self.surface, b, obs, node, op)
+            if op == "set_text" and result and result.get("value_verified") is True:
+                post["value_verified"] = True
             if op in ("invoke", "shortcut") and (
                 args.get("chord", "").casefold() in ("ctrl+shift+s", "ctrl+m", "f12", "ctrl+o")
                 or any(k in (node.get("name") or "").casefold() for k in ("save as", "export"))
@@ -408,6 +439,7 @@ class Engine:
     def run(self, b, goal, guide=None, recording=None):
         obs = None
         history = []
+        last_edit = None
         budget = min(96, max(20, len(goal.split()) * 2))
         if self.review:
             budget = 10
@@ -423,6 +455,8 @@ class Engine:
             if self.private:
                 raise RuntimeError("Private session")
             refresh, updates = plan
+            if refresh:
+                last_edit = None
             for update in updates:
                 goal += "\nUpdated instruction: " + update
             if obs is None or refresh:
@@ -443,6 +477,13 @@ class Engine:
             }
             if self.progress:
                 self.progress(f"Planning · Step {step + 1}")
+            if last_edit and (last_edit.binding != b or last_edit.context != obs["context"]):
+                last_edit = None
+            if last_edit:
+                task["last_edit"] = {
+                    "id": last_edit.control,
+                    "status": "Exact text verified by Windows" if last_edit.verified else "Field change observed",
+                }
             outgoing = obs
             if self.review:
                 try:
@@ -456,7 +497,19 @@ class Engine:
                     raise RuntimeError("Sharing declined or expired")
                 if self.audit:
                     self.audit("Share frame" if outgoing["image"] else "Share controls", "Approved once", "Requested")
-            op, args = self.planner.choose(task, outgoing)
+            try:
+                op, args = self.planner.choose(task, outgoing)
+            except ImageScreeningUnavailable:
+                if self.planner.controls_only or not outgoing["image"]:
+                    raise
+                # The planner belongs to this run. Re-enter the usual cancellation,
+                # foreground and optional per-send review gates before requesting again.
+                self.planner.controls_only = True
+                if self.audit:
+                    self.audit("NVIDIA", "Image screening unavailable", "Switching to controls only")
+                if self.progress:
+                    self.progress("NVIDIA image screening unavailable · Using controls only")
+                continue
             if op not in ("finish", "stop") and self.action_delay:
                 self.surface.cancelled.wait(self.action_delay)
             try:
@@ -481,6 +534,8 @@ class Engine:
                 try:
                     feedback = self.annotate(self, b, region, op, args)
                 except Replan:
+                    if self.audit:
+                        self.audit(op, "Interrupted", "No input")
                     continue
                 if self.audit:
                     self.audit(op, "Session", "Displayed")
@@ -497,11 +552,15 @@ class Engine:
                     raise RuntimeError("Unavailable transition")
                 b = target
                 obs = self.observe(b)
+                if self.audit:
+                    self.audit(op, "Executed", "Window activated")
                 step += 1
                 continue
             if op == "stop":
                 raise RuntimeError("Planner stopped")
             if op == "finish":
+                if self.audit:
+                    self.audit(op, "Planner finished", "Check result")
                 return "Planner finished. Check the result."
             node = next((n for n in obs["nodes"] if n["id"] == args.get("id")), None)
             if guide:
@@ -511,30 +570,74 @@ class Engine:
                 if not node:
                     raise RuntimeError("No guide target")
                 return guide(obs["region"], node["rect"], op)
+            # A model can repeat a completed focus or selection. Neither can
+            # produce the change required by verify() when already satisfied.
+            reason = None
+            if op == "focus" and node and node.get("focus") is True:
+                reason = "Already focused"
+            elif op == "select" and node and node.get("selected") is True:
+                reason = "Already selected"
+            elif op == "set_text" and node and last_edit and (
+                last_edit.control == args["id"] and last_edit.text == args["text"]
+            ):
+                reason = "Text already entered"
+            if reason:
+                if consecutive:
+                    raise RuntimeError("Planner repeated an already satisfied action")
+                if self.audit:
+                    self.audit(op, "Not dispatched", reason)
+                history.append([op, "not dispatched", reason, node["id"]])
+                consecutive += 1
+                step += 1
+                obs = self.observe(b)
+                continue
             if self.progress:
                 device = " · Uses your mouse" if op in SPATIAL else ""
                 self.progress(f"Step {step + 1} · {op.replace('_', ' ').capitalize()}{device}")
             try:
                 post = self.perform(b, obs, op, args)
             except Replan:
+                if self.audit:
+                    self.audit(op, "Interrupted", "No input")
                 continue
             except RuntimeError as error:
-                if self.review:
-                    raise
-                if str(error) not in ("stale", "no change", "unsupported") or consecutive >= 1:
+                needs_focus = (
+                    str(error) == "unsupported" and op == "set_text"
+                    and node and node["role"] == 50004 and not node["focus"]
+                )
+                if self.review or consecutive >= 1 or (not needs_focus and str(error) not in ("stale", "no change")):
                     raise
                 consecutive += 1
                 step += 1
                 history.append([op, "not dispatched", str(error)])
+                if self.audit:
+                    self.audit(op, "Not dispatched", str(error))
                 guard(b)
-                obs = self.observe(b)
-                continue
+                fresh = self.observe(b)
+                if not needs_focus or step >= budget:
+                    obs = fresh
+                    continue
+                # Focus is a separate, verified action. Never replay text automatically.
+                node = self._same_editor(obs, fresh, node)
+                obs, op, args = fresh, "focus", {"id": node["id"]}
+                if self.audit:
+                    self.audit(op, "Focus before typing", "Pending")
+                try:
+                    post = self.perform(b, obs, op, args)
+                except Replan:
+                    if self.audit:
+                        self.audit(op, "Interrupted", "No input")
+                    continue
             consecutive = 0
             step += 1
+            # Keep text local for duplicate detection. Only the helper's readback
+            # status and control ID belong in the next model request.
+            last_edit = None
+            if op == "set_text":
+                last_edit = LastEdit(b, post["context"], args["id"], args["text"], post.get("value_verified", False))
             history.append([op, "observed change", node["name"][:50] if node else ""])
             if self.audit:
-                self.audit(op, "Executed", "Observed change")
-            b = post["binding"]
+                self.audit(op, "Executed", "Text verified" if post.get("value_verified") else "Observed change")
             if recording is not None and op not in SPATIAL:
                 recording.append(
                     record(
@@ -547,6 +650,7 @@ class Engine:
                     )
                 )
                 recording[-1]["class"] = gui.GetClassName(b["hwnd"])
+            b = post["binding"]
             obs = post
         raise RuntimeError("Step limit reached")
 

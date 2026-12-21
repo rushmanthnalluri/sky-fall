@@ -211,7 +211,11 @@ def repair_view(obs, target):
     return {"region": [left, top, w, h], "nodes": candidates, "image": bytes(buf.data())}
 
 
-def api_error(provider, error):
+class ImageScreeningUnavailable(RuntimeError):
+    """The same NVIDIA model can be offered a controls-only desktop request."""
+
+
+def api_error(provider, error, *, desktop_image=False):
     """Map a bounded provider response to fixed messages. Never display raw request or response text."""
     prefix = f"{provider} returned HTTP {error.code}. "
     if provider == "NVIDIA":
@@ -229,12 +233,15 @@ def api_error(provider, error):
             message = str(raw_msg).lower()
         except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
             message = ""
-        if "content safety screening" in message:
-            return (
+        if "content safety screening" in message or "image screening" in message:
+            hint = (
                 prefix
                 + "NVIDIA image screening is temporarily unavailable. "
                 + "Enable Exclude screenshots and mouse actions, or switch to Gemini."
             )
+            if desktop_image and error.code == 503 and "temporarily unavailable" in message:
+                raise ImageScreeningUnavailable(hint) from None
+            return hint
         if "degraded function" in message:
             return (
                 prefix
@@ -332,12 +339,13 @@ class Planner:
             if self.controls_only:
                 raise RuntimeError("Visual selector repair requires screenshot consent")
             obs = repair_view(obs, goal["repair"])
+        controls_only = self.controls_only or not obs["image"]
         if repair or sample:
             allowed = ["focus", "stop"]
         elif practice:
             allowed = ["focus", "set_text", "stop"]
         else:
-            allowed = [op for op in TOOLS if not (self.controls_only and op in VISUAL_TOOLS)]
+            allowed = [op for op in TOOLS if not (controls_only and op in VISUAL_TOOLS)]
         content = [
             {
                 "type": "text",
@@ -346,7 +354,7 @@ class Planner:
                 ),
             }
         ]
-        if obs["image"] and not self.controls_only:
+        if not controls_only:
             content.append(
                 {
                     "type": "image_url",
@@ -367,14 +375,23 @@ class Planner:
                 {"role": "user", "content": content},
             ],
         }
+        if "finish" in allowed and self.provider == "NVIDIA":
+            body["messages"][0]["content"] += (
+                " Prefer finish with {} when done. Its optional text summary is ignored."
+            )
         if not repair:
             body["messages"][0]["content"] += (
+                " Check progress and current control state before choosing the next action."
+                " Never focus an already focused field. If focus is true and typing is still needed,"
+                " call set_text directly. Do not repeat a completed edit."
+                " When last_edit reports exact text verified by Windows, the requested text was read back"
+                " successfully. Call finish if this completes the task, even if the field value is hidden."
                 " Use reply with plain text to answer a question or explain a procedure in the sidebar."
                 " It ends the task without desktop input. Never include secrets."
             )
-        if self.controls_only:
+        if controls_only:
             body["messages"][0]["content"] += (
-                " Only control labels and geometry are available. Use control IDs, never spatial input."
+                " Use control IDs, focus, selection state, and verified progress. Never use spatial input."
             )
         elif not repair:
             body["messages"][0]["content"] += (
@@ -427,12 +444,18 @@ class Planner:
             op, args, tokens = decode(self.config.protocol, json.loads(raw))
             if op not in allowed:
                 raise ValueError("Tool unavailable")
+            if self.provider == "NVIDIA" and op == "finish" and isinstance(args, dict) and "text" in args:
+                summary = args.pop("text")
+                if not isinstance(summary, str) or len(summary) > 1024:
+                    raise ValueError("Invalid completion summary")
             action = validate(op, args)
             self.tokens += int(tokens or 0)
             return action
         except urllib.error.HTTPError as error:
             try:
-                reason = api_error(self.provider, error)
+                reason = api_error(
+                    self.provider, error, desktop_image=not (controls_only or repair or sample or practice)
+                )
             finally:
                 error.close()
             raise RuntimeError(reason) from None

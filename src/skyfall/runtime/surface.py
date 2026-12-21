@@ -75,6 +75,7 @@ def executable():
 
 class Surface:
     input_guard = staticmethod(nullcontext)
+    failure = None
 
     def __init__(self, *, watch_mouse=False):
         self.nonce = secrets.token_hex(16)
@@ -121,7 +122,7 @@ class Surface:
         was_down = False
         while not self.cancelled.wait(0.025):
             if self.child.poll() is not None:
-                self.close()
+                self._fail("Helper stopped unexpectedly")
                 break
             down = bool(c.windll.user32.GetAsyncKeyState(27) & 0x8000)
             if down and not was_down:
@@ -134,6 +135,11 @@ class Surface:
 
     def mouse_moved(self):
         return self.movement is not None and win32event.WaitForSingleObject(self.movement, 0) == 0
+
+    def _fail(self, reason):
+        if not self.cancelled.is_set():
+            self.failure = reason
+            self.close()
 
     def close(self):
         self.cancelled.set()
@@ -180,7 +186,7 @@ class Surface:
         ).encode()
         if len(raw) > 65536:
             raise ValueError("Request too large")
-        timer = threading.Timer(15, self.close)
+        timer = threading.Timer(15, self._fail, args=("Helper timed out",))
         timer.start()
         try:
             # Commit the frame under the same lock as user updates. Never hold

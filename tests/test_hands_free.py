@@ -329,7 +329,8 @@ def test_catalog_window_state_validates_binding(monkeypatch):
     assert hasattr(engine.Engine, "__init__")
 
 
-def test_run_records_real_error_instead_of_cancelled(monkeypatch):
+@pytest.mark.parametrize("failure", [None, "Helper timed out", "Helper stopped unexpectedly", "Cancelled"])
+def test_run_records_real_error_instead_of_cancelled(monkeypatch, failure):
     app = QApplication.instance() or QApplication([])
     binding = {"hwnd": 101}
     target = (binding, "Notepad.exe")
@@ -357,11 +358,13 @@ def test_run_records_real_error_instead_of_cancelled(monkeypatch):
         "observe",
         lambda *args: {"region": [0, 0, 200, 100], "nodes": [], "image": b"img"},
     )
-    monkeypatch.setattr(
-        window.Planner,
-        "choose",
-        Mock(side_effect=RuntimeError("NVIDIA image screening is temporarily unavailable.")),
-    )
+    def failed_plan(*_):
+        if failure:
+            helper.failure = None if failure == "Cancelled" else failure
+            helper.cancelled.set()
+        raise RuntimeError("NVIDIA image screening is temporarily unavailable.")
+
+    monkeypatch.setattr(window.Planner, "choose", failed_plan)
 
     bar = window.Bar()
     bar.recorded.connect(recorded.append)
@@ -375,8 +378,7 @@ def test_run_records_real_error_instead_of_cancelled(monkeypatch):
         bar.worker.join(timeout=3)
         app.processEvents()
         assert recorded
-        assert recorded[0]["stop"] == "NVIDIA image screening is temporarily unavailable."
-        assert recorded[0]["stop"] != "Cancelled"
+        assert recorded[0]["stop"] == (failure or "NVIDIA image screening is temporarily unavailable.")
     finally:
         bar.close()
         app.processEvents()
@@ -391,7 +393,8 @@ def test_engine_recovers_once_from_unsupported_unfocused_edit(monkeypatch):
     obs = {
         "region": [0, 0, 400, 200],
         "image": b"img",
-        "nodes": [{"id": 1, "role": 50004, "name": "Message", "aid": "", "rect": [0, 0, 100, 30], "focus": False}],
+        "nodes": [{"id": 1, "role": 50004, "name": "Message", "aid": "", "rect": [0, 0, 100, 30],
+                   "focus": False, "source": "uia"}],
         "binding": binding,
         "session": "s",
         "seq": 1,
@@ -400,7 +403,7 @@ def test_engine_recovers_once_from_unsupported_unfocused_edit(monkeypatch):
     }
     surface = Mock(cancelled=threading.Event(), movement=None, nonce="s", seq=1)
     surface.mouse_moved.return_value = False
-    calls = iter([("set_text", {"id": 1, "text": "hi"}), ("finish", {})])
+    calls = iter([("set_text", {"id": 1, "text": "hi"}), ("set_text", {"id": 4, "text": "hi"}), ("finish", {})])
     seen_history = []
 
     def choose(task, _obs):
@@ -408,9 +411,19 @@ def test_engine_recovers_once_from_unsupported_unfocused_edit(monkeypatch):
         return next(calls)
 
     eng = engine.Engine(surface, [binding], lambda _: True, Mock(choose=choose))
-    eng.observe = lambda b: obs
-    eng.perform = Mock(side_effect=RuntimeError("unsupported"))
+    fresh = dict(obs, nodes=[dict(obs["nodes"][0], id=4)])
+    focused = dict(fresh, nodes=[dict(fresh["nodes"][0], focus=True)], stamp=2, context=2)
+    typed = dict(focused, stamp=3, context=3)
+    eng.observe = Mock(side_effect=[obs, fresh])
+    surface.ask.side_effect = [obs, RuntimeError("unsupported"), {"applied": True}, focused,
+                               focused, {"applied": True}, typed]
+    monkeypatch.setattr("skyfall.desktop.verify.guard", lambda _: None)
+    monkeypatch.setattr("skyfall.desktop.verify.settle_focus", lambda _: None)
     result = eng.run(binding, "say hi")
     assert "finished" in result.lower()
-    assert seen_history[1] == [["set_text", "not dispatched", "unsupported"]]
+    assert seen_history[1] == [["set_text", "not dispatched", "unsupported"],
+                               ["focus", "observed change", "Message"]]
+    assert [(call.args[1], call.kwargs["id"]) for call in surface.ask.call_args_list if len(call.args) > 1] == [
+        ("set_text", 1), ("focus", 4), ("set_text", 4)
+    ]
 

@@ -19,7 +19,7 @@ Redundant manual **List models**, **Test**, and **Test microphone** buttons have
 **Verified live AI providers and current limits:**
 
 - **Google Gemini** (`gemini-3.1-flash-lite` default): verified live with vision, full tool calling, and the 2-step Practice workflow (`click` → `type_text "Hello, Founder Labs"`).
-- **NVIDIA** (`nvidia/nemotron-3.5-super-vl-120b-a12b` default, `nvidia/nemotron-3.5-lightning-30b-a3b` text-only): verified live for single-call tool workflows with `parallel_tool_calls: False` in controls-only mode. NVIDIA's image safety screening currently returns HTTP 503 for images on multimodal models, so enable **Exclude screenshots and mouse actions** under **Advanced** for NVIDIA desktop tasks. `nvidia/nemotron-3-ultra-550b-a55b` may report degraded server status, and `moonshotai/kimi-k3.1-pro` is labeled `May time out`.
+- **NVIDIA** uses `nvidia/nemotron-3.5-super-vl-120b-a12b` by default. If NVIDIA reports a temporary image screening outage with HTTP 503, Run and Guide retry once with controls only on the same model. Reviewed tasks ask again before sending. Enable **Exclude screenshots and mouse actions** under **Advanced** to omit images from the start or use a text-only model such as `nvidia/nemotron-3.5-lightning-30b-a3b`.
 
 **Credential safety.** Cross-provider key mismatch detection rejects obvious misplaced keys (for example, pasting an `nvapi-` key into Gemini) before saving and flags mismatched saved keys with a warning dot and hint. A one-click **Remove** button next to **Key saved · Replace…** / **Wrong key saved · Replace…** deletes a saved credential from Windows Credential Manager so Skyfall can fall back to the matching environment variable or a new key.
 

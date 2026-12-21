@@ -1276,6 +1276,8 @@ class Bar(QWidget):
         self.cloud.setEnabled(bool(model))
         details = "Shares your task, control labels, and "
         details += "no images." if controls else "masked screenshots."
+        if name == "NVIDIA" and not controls:
+            details += " If image screening is offline, Skyfall retries once with controls only."
         self.key_btn.setEnabled(not self.busy())
         if name == HOSTED:
             self.cloud.setText("Allow this destination and data for this session")
@@ -1347,8 +1349,6 @@ class Bar(QWidget):
             hint = f"Key ready — allow sharing below and click Use {SHORT_NAMES.get(name, name)}."
         else:
             hint = f"Paste your {PRESETS[name][3]} API key to get started."
-        if name == "NVIDIA" and not controls:
-            hint += " Tip: enable Exclude screenshots under Advanced if NVIDIA returns HTTP 503."
         if name in PRESETS:
             self.vendor.setItemText(
                 self.vendor.currentIndex(),
@@ -1839,8 +1839,8 @@ class Bar(QWidget):
         self.engine = None
         self.voice.paused = False
         self.task_mode = mode
-        self.status.setText("Running · Escape stops the helper")
-        from .artifacts import event, new_run
+        self.status.setText("Running · Press Escape twice to stop")
+        from .artifacts import event, finish_run, new_run
 
         audit = None
         if mode in ("run", "guide"):
@@ -1850,7 +1850,7 @@ class Bar(QWidget):
             audit = new_run(model, "Desktop task" if mode == "run" else "Desktop guide")
 
         def work():
-            was_cancelled = False
+            failure = None
             try:
                 if mode == "run" and gui.GetForegroundWindow() != scope[0][0]["hwnd"]:
                     with contextlib.suppress(RuntimeError, OSError, pywintypes.error):
@@ -1882,31 +1882,18 @@ class Bar(QWidget):
                                 scope[0][0], goal, self.showGuide.emit if mode == "guide" else None, self.steps
                             )
                     except Exception:
-                        was_cancelled = s.cancelled.is_set()
+                        if s.cancelled.is_set():
+                            cause = getattr(s, "failure", None)
+                            failure = cause if isinstance(cause, str) else "Cancelled"
                         raise
                 if audit:
-                    audit["stop"] = "Guide shown" if mode == "guide" else "Planner finished · Check result"
+                    finish_run(audit, msg or "Guide shown")
                 self.done.emit(msg or "Guide shown")
             except Exception as exc:  # noqa: BLE001 -- UI boundary hides provider and OS data
                 reason = str(exc) if type(exc) == RuntimeError else "Stopped · " + type(exc).__name__
+                reason = failure or ("Cancelled" if reason == "Stopped" else reason)
                 if audit:
-                    if was_cancelled or reason == "Stopped":
-                        stop_text = "Cancelled"
-                    elif reason in (
-                        "Step limit reached",
-                        "Two-minute limit reached",
-                        "Sharing declined or expired",
-                        "Approval denied or expired",
-                        "Approval invalidated",
-                        "Planner stopped",
-                        "no change",
-                    ):
-                        stop_text = reason
-                    else:
-                        stop_text = reason[:140]
-                    audit["stop"] = stop_text
-                    if audit["steps"] and audit["steps"][-1]["verification"] == "Pending":
-                        audit["steps"][-1]["verification"] = stop_text
+                    finish_run(audit, reason[:200])
                 self.done.emit(reason)
             finally:
                 if audit:

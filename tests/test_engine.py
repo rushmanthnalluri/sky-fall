@@ -275,3 +275,33 @@ def test_surface_env_forwards_scan_flags():
     text = src.read_text(encoding="utf-8")
     assert '"SKYFALL_MASK_NUMBERS"' in text and '"SKYFALL_SCAN_TEXT"' in text
 
+
+@pytest.mark.parametrize("case", ["child", "foreign", "other_window", "stuck", "null"])
+def test_focus_wait_accepts_only_transient_same_process_child(monkeypatch, case):
+    from unittest.mock import Mock
+
+    from skyfall.desktop import verify
+
+    binding = {"hwnd": 1, "pid": 2, "started": 3}
+    gui = Mock()
+    gui.GetForegroundWindow.side_effect = {
+        "child": [4, 1, 1, 1],
+        "stuck": [4] * 11,
+        "null": [0],
+    }.get(case, [4])
+    gui.GetAncestor.return_value = 5 if case == "other_window" else 1
+    monkeypatch.setattr(verify, "gui", gui)
+    monkeypatch.setattr(verify, "identity", lambda h: (
+        dict(binding, hwnd=h, pid=6 if case == "foreign" else 2), "test.exe"
+    ))
+    before = node(focus=False)
+    surface = Mock()
+    post = {"nodes": [node()]}
+    surface.ask.return_value = post
+    if case == "child":
+        assert verify.verify(surface, binding, {}, before, "focus") is post
+    else:
+        with pytest.raises(RuntimeError, match="Target changed"):
+            verify.verify(surface, binding, {}, before, "focus")
+        surface.ask.assert_not_called()
+

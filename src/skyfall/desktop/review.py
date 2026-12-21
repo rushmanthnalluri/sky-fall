@@ -94,11 +94,13 @@ class Review(QDialog):
         self.labels = QCheckBox("Include control labels")
         self.labels.setChecked(True)
         self.labels.toggled.connect(self.refresh)
-        if not planner.controls_only:
+        if not planner.controls_only and self.obs["image"]:
             layout.addWidget(QLabel("Drag over private areas to black them out and omit labels."))
             self.canvas = Canvas(self.obs["image"])
             self.canvas.masked.connect(self.masked)
             layout.addWidget(self.canvas)
+        else:
+            layout.addWidget(QLabel("Controls only · No screenshot will be sent."))
         layout.addWidget(self.labels)
         self.details = QPlainTextEdit()
         self.details.setReadOnly(True)
@@ -144,7 +146,7 @@ class Review(QDialog):
     def refresh(self):
         nodes = self.obs["nodes"]
         if not self.labels.isChecked():
-            nodes = [dict(n, name="") for n in nodes]
+            nodes = [dict(n, name="", value=None) for n in nodes]
         self.outgoing = dict(self.obs, nodes=nodes, image=self.canvas.data if self.canvas else None)
         self.send.setEnabled(self.canvas is None or bool(self.canvas.data))
         self.details.setPlainText(

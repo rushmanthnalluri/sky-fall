@@ -1,5 +1,18 @@
 # Benchmarks and verification
 
+## Live desktop provider checks on 2026-12-21
+
+The final paired run of `python tests/windows/live_providers.py NVIDIA Gemini` used the release Windows helper and a disposable Win32 form. Each provider focused the Name field, set the requested text once and finished. The test independently read the field through Windows and compared it with the expected string. The password field stayed masked.
+
+| Provider | Requests | Observed result |
+|---|---:|---|
+| NVIDIA Nemotron 3.5 Super VL | 4 | Image screening returned HTTP 503. Three controls-only requests completed the task on the same model. |
+| Gemini 3.1 Flash-Lite | 4 | The model proposed the same edit twice. Skyfall withheld the duplicate and the model finished on the next request. |
+
+This opt-in test uses saved or environment credentials and may incur provider charges. Build the release `skyfall-fixture` and `skyfall-surface` binaries first. It exercises the Python engine with real provider calls and native input. It does not measure general application reliability, speech recognition or NVIDIA image processing success.
+
+## Earlier baseline
+
 Measured results below are recorded on **Windows 11 x64** (`10.0.26300`, `English_United States`, single monitor, `96 DPI`, commit `e2eb3c4`) against the rebuilt development package and native helper:
 
 - **Development MSI (`dist/Skyfall-2.0.0-x64.msi`)**: `114,327,552` bytes, `317` files, unsigned development build, SHA-256 `95e1c95d4709cb6709398c25e7eac6700bdd65418a4f0505c74969206abec469`

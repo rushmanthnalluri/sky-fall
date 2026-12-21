@@ -572,7 +572,8 @@ def test_review_before_send(desktop, monkeypatch, choice):
     image = io.BytesIO()
     Image.new("RGB", (400, 200), "white").save(image, "JPEG")
     obs = {"region": [0,0,400,200], "image": image.getvalue(),
-           "nodes":[{"id":1,"role":50004,"focus":True,"name":"fixture-private","rect":[0,0,400,200]}]}
+             "nodes":[{"id":1,"role":50004,"focus":True,"name":"fixture-private","value":"draft-value",
+                       "rect":[0,0,400,200]}]}
     monkeypatch.setattr(runtime.Engine, "observe", lambda *args: obs)
     choose = Mock(return_value=("finish", {}))
     monkeypatch.setattr(window.Planner, "choose", choose)
@@ -591,6 +592,7 @@ def test_review_before_send(desktop, monkeypatch, choice):
         QTest.mousePress(canvas, Qt.LeftButton, pos=center-QPoint(50,50))
         QTest.mouseRelease(canvas, Qt.LeftButton, pos=center+QPoint(50,50))
         assert "fixture-private" not in panel.details.toPlainText()
+        assert "draft-value" not in panel.details.toPlainText()
         snap(panel, "review")
         click(panel.send)
     elif choice == "reject":

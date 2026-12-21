@@ -40,7 +40,22 @@ def new_run(model, task="Practice greeting"):
 
 
 def event(run, action, decision, result):
+    # A proposal, its approval and its verification describe one action.
+    if run["steps"] and run["steps"][-1]["verification"] == "Pending":
+        pending = run["steps"][-1]
+        if pending["action"] == action and decision != "Proposed":
+            if decision != "Executed" or pending["decision"] == "Proposed":
+                pending["decision"] = decision
+            pending["verification"] = result
+            return
+        pending["verification"] = "Superseded"
     run["steps"].append({"time": now(), "action": action, "decision": decision, "verification": result})
+
+
+def finish_run(run, outcome):
+    run["stop"] = outcome
+    if run["steps"] and run["steps"][-1]["verification"] == "Pending":
+        run["steps"][-1]["verification"] = outcome
 
 
 def markdown(run):

@@ -45,7 +45,7 @@ with tempfile.TemporaryDirectory(dir="build/v2") as folder:
             def probe(h, _, hits=hits):
                 if (
                     win32process.GetWindowThreadProcessId(h)[1] == app.pid
-                    and win32gui.GetWindowText(h) == "Skyfall   /   Windows"
+                    and win32gui.GetWindowText(h) == "Skyfall"
                 ):
                     hits.append(h)
 

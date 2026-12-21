@@ -193,11 +193,14 @@ impl Session {
             }
         }
         let context_val = context.finish();
+        // Compare the same UIA and pinned rectangles when consuming a grant.
+        // Additional OCR masks still fail closed if they cannot be revalidated.
+        tree.masks.extend(self.policy.mapped(region, size));
         let mut digest = self.key.build_hasher();
         context_val.hash(&mut digest);
         let mut targets = HashMap::new();
         for n in &tree.nodes {
-            if n.id > 0 {
+            if n.id > 0 && !tree.masks.iter().any(|m| overlap(n.rect, *m)) {
                 targets.insert(n.id, self.node_sig(n));
             }
             if n.focus
@@ -281,11 +284,17 @@ impl Session {
                             String::from_utf16_lossy(&cls[..n]) == "#32770"
                         };
                         if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
-                            if p.CurrentIsReadOnly()?.as_bool()
-                                || p.CurrentValue()?.to_string() == q.text
-                                || GetForegroundWindow() != hwnd
-                            {
+                            if GetForegroundWindow() != hwnd {
+                                return Err("stale".into());
+                            }
+                            if p.CurrentValue()?.to_string() == q.text {
                                 return Err("no change".into());
+                            }
+                            if p.CurrentIsReadOnly()?.as_bool() {
+                                return Err("Field is read-only".into());
+                            }
+                            if GetForegroundWindow() != hwnd {
+                                return Err("stale".into());
                             }
                             if dialog {
                                 if !e.CurrentHasKeyboardFocus()?.as_bool() {
@@ -309,6 +318,7 @@ impl Session {
                                 if p.CurrentValue()?.to_string() != q.text {
                                     return Err("unverified".into());
                                 }
+                                return Ok((json!({"applied":true,"value_verified":true}), vec![]));
                             }
                         } else if node.focus && e.CurrentHasKeyboardFocus()?.as_bool() {
                             skyfall_windows::shortcut::type_text(hwnd, &q.text)?;
@@ -325,7 +335,6 @@ impl Session {
         if img.width != size[0] || img.height != size[1] {
             return Err("geometry".into());
         }
-        tree.masks.extend(self.policy.mapped(region, size));
         for &m in &tree.masks {
             img.mask(m)?
         }
@@ -373,6 +382,25 @@ impl Session {
         ))
     }
 }
+fn public_error<'a>(op: &str, reason: &'a str) -> &'a str {
+    match reason {
+        "masked or outside" | "scope" | "geometry" | "drift" | "stale" | "empty" | "no change"
+        | "unverified" | "Field is read-only" => reason,
+        // A missing ValuePattern on an unfocused edit refuses the request before input.
+        // Pointer dispatch can also report unsupported, but may already have moved the mouse.
+        "unsupported" if op == "set_text" => reason,
+        "stopped" => "Stopped",
+        _ => "inspection or dispatch failed",
+    }
+}
+
+#[test]
+fn helper_reports_only_safe_refusals() {
+    assert_eq!(public_error("set_text", "unsupported"), "unsupported");
+    assert_eq!(public_error("drag", "unsupported"), "inspection or dispatch failed");
+    assert_eq!(public_error("set_text", "private OS detail"), "inspection or dispatch failed");
+}
+
 fn main() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -416,11 +444,7 @@ fn main() -> Result<()> {
         }
         let (mut info, img) = session.run(&q).unwrap_or_else(|e| {
             let reason = e.to_string();
-            let code = match reason.as_str() {
-                "masked or outside" | "scope" | "geometry" | "drift" | "stale" | "empty" | "no change"
-                | "unverified" => reason.as_str(),
-                _ => "inspection or dispatch failed",
-            };
+            let code = public_error(&q.op, &reason);
             (json!({"error":code}), vec![])
         });
         info["seq"] = json!(seq);

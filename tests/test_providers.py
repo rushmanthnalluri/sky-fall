@@ -39,6 +39,29 @@ OBS = {
 GOAL = {"request": "Show Draft"}
 
 
+@pytest.mark.parametrize("args", [
+    {}, {"text": "private summary"}, {"text": 3}, {"text": "x" * 1025},
+    {"text": "ignored", "action": "click"}, {"summary": "unexpected"},
+])
+def test_nvidia_optional_finish_summary_is_bounded_and_discarded(monkeypatch, args):
+    client = planner.Planner("NVIDIA", "fixture", controls_only=True)
+    client.session_key = "fixture"
+    fn = {"name": "finish", "arguments": json.dumps(args)}
+    response = {"choices": [{"message": {"tool_calls": [{"function": fn}]}}]}
+    opener = Mock()
+    opener.open.return_value = io.BytesIO(json.dumps(response).encode())
+    monkeypatch.setattr(planner.urllib.request, "build_opener", lambda *_: opener)
+    if args in ({}, {"text": "private summary"}):
+        assert client.choose(GOAL, OBS) == ("finish", {})
+    else:
+        with pytest.raises(RuntimeError, match="one valid tool"):
+            client.choose(GOAL, OBS)
+    body = json.loads(opener.open.call_args.args[0].data)
+    finish = next(t["function"] for t in body["tools"] if t["function"]["name"] == "finish")
+    assert finish["parameters"]["properties"] == {"text": {"type": "string", "maxLength": 1024}}
+    assert "private summary" not in str(body)
+
+
 @pytest.mark.parametrize("controls_only", [False, True])
 def test_nvidia_probe_and_key_scope(monkeypatch, controls_only):
     from skyfall.runtime import nvidia

@@ -63,8 +63,15 @@ def encode(provider, body, key):
     if protocol == "chat":
         if provider.credential == "NVIDIA":
             body["stream"] = False
+            body["temperature"] = 0
             body["max_tokens"] = 4096
             body["parallel_tool_calls"] = False
+            # Nemotron sometimes supplies a completion summary even when
+            # instructed to use {}. This field is never a desktop command.
+            for tool in body["tools"]:
+                fn = tool["function"]
+                if fn["name"] == "finish":
+                    fn["parameters"]["properties"]["text"] = {"type": "string", "maxLength": 1024}
             # Text-only backends may reject even a one-part multimodal array.
             user = body["messages"][1]
             if len(user["content"]) == 1:

@@ -12,6 +12,22 @@ def guard(binding):
         raise RuntimeError("Target changed")
 
 
+def settle_focus(binding):
+    # UIA SetFocus can briefly report the child Edit HWND as foreground.
+    # Wait only for our own descendant. The normal guard still requires the
+    # exact bound top-level HWND before any observation or subsequent input.
+    for _ in range(10):
+        h = gui.GetForegroundWindow()
+        if h == binding["hwnd"]:
+            return
+        if not h or gui.GetAncestor(h, 2) != binding["hwnd"]:
+            raise RuntimeError("Target changed")
+        child, _ = identity(h)
+        if any(child[key] != binding[key] for key in ("pid", "started")):
+            raise RuntimeError("Target changed")
+        time.sleep(0.005)
+
+
 def crop(obs, node):
     if not obs["image"]:
         return None
@@ -27,6 +43,8 @@ def crop(obs, node):
 
 def verify(surface, binding, pre, node, op):
     end = time.monotonic() + 3
+    if op == "focus":
+        settle_focus(binding)
     while True:
         guard(binding)
         post = surface.ask(binding)

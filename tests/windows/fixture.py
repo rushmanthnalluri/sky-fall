@@ -34,7 +34,11 @@ def smoke():
             edits = [n for n in obs["nodes"] if n["role"] == 50004]
             assert len(edits) == 1
             node = edits[0]
-            assert s.ask(binding, "set_text", id=node["id"], text="SkyfallV2")["applied"]
+            button = next(n for n in obs["nodes"] if n["role"] == 50000)
+            refused(lambda: s.ask(binding, "set_text", id=button["id"], text="unused"), "unsupported")
+            s.ask(binding)
+            result = s.ask(binding, "set_text", id=node["id"], text="SkyfallV2")
+            assert result["applied"] and result["value_verified"] and "SkyfallV2" not in str(result)
             post = s.ask(binding)
             assert obs["stamp"] != post["stamp"]
             refused(lambda: s.ask(binding, "set_text", id=node["id"], text="SkyfallV2"), "no change")
@@ -45,6 +49,11 @@ def smoke():
             obs = s.ask(binding)
             assert all(n["role"] != 50004 for n in obs["nodes"])
             assert QImage.fromData(obs["image"]).pixelColor(150, 24).lightness() < 10
+            refused(lambda: s.ask(binding, "focus", id=node["id"]), "stale")
+            obs = s.ask(binding)
+            button = next(n for n in obs["nodes"] if n["role"] == 50000)
+            assert s.ask(binding, "focus", id=button["id"])["applied"]
+            assert any(n["role"] == 50000 and n["focus"] for n in s.ask(binding)["nodes"])
         os.environ["SKYFALL_NEVER_SHARE"] = "skyfall-fixture.exe"
         with Surface() as s:
             refused(lambda: s.ask(binding), "scope")
