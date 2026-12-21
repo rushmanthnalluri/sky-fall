@@ -1,3 +1,4 @@
+import contextlib
 import ctypes
 import os
 import sys
@@ -1931,10 +1932,8 @@ class Bar(QWidget):
     def closeEvent(self, event):
         app = QApplication.instance()
         if app is not None:
-            try:
+            with contextlib.suppress(TypeError, RuntimeError):
                 app.focusChanged.disconnect(self._ensure_focus_visible)
-            except (TypeError, RuntimeError):
-                pass
         if self.practice:
             self.practice.close()
         self.session_key = None

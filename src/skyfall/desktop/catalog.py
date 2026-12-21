@@ -1,3 +1,4 @@
+import contextlib
 import ctypes as c
 import os
 import threading
@@ -16,24 +17,23 @@ import win32process
 from skyfall.runtime.surface import identity
 
 _DISCOVER_TTL = 60.0
-_CACHE = (0.0, None)
+_CACHE = {"at": 0.0, "entries": None, "gen": 0}
 _CACHE_LOCK = threading.Lock()
-_CACHE_GEN = 0
 
 
 def invalidate():
-    global _CACHE, _CACHE_GEN
     with _CACHE_LOCK:
-        _CACHE = (0.0, None)
-        _CACHE_GEN += 1
+        _CACHE["at"] = 0.0
+        _CACHE["entries"] = None
+        _CACHE["gen"] += 1
 
 
 def discover(refresh=False):
-    global _CACHE
     now = time.monotonic()
     with _CACHE_LOCK:
-        cached_at, cached = _CACHE
-        gen = _CACHE_GEN
+        cached_at = _CACHE["at"]
+        cached = _CACHE["entries"]
+        gen = _CACHE["gen"]
         if not refresh and cached is not None and now - cached_at < _DISCOVER_TTL:
             return dict(cached)
     result = {}
@@ -77,20 +77,20 @@ def discover(refresh=False):
     try:
         pythoncom.CoInitialize()
         initialized = True
-        folder = win32com.client.Dispatch("Shell.Application").NameSpace("shell:AppsFolder")
-        if folder is not None:
-            for item in folder.Items():
-                item_path = getattr(item, "Path", None)
-                if item_path and "!" in item_path:
-                    result[(item.Name, item_path)] = "packaged"
-    except (OSError, AttributeError, pywintypes.com_error):
-        pass
+        with contextlib.suppress(OSError, AttributeError, pywintypes.com_error):
+            folder = win32com.client.Dispatch("Shell.Application").NameSpace("shell:AppsFolder")
+            if folder is not None:
+                for item in folder.Items():
+                    item_path = getattr(item, "Path", None)
+                    if item_path and "!" in item_path:
+                        result[(item.Name, item_path)] = "packaged"
     finally:
         if initialized:
             pythoncom.CoUninitialize()
     with _CACHE_LOCK:
-        if _CACHE_GEN == gen:
-            _CACHE = (time.monotonic(), dict(result))
+        if _CACHE["gen"] == gen:
+            _CACHE["at"] = time.monotonic()
+            _CACHE["entries"] = dict(result)
     return result
 
 

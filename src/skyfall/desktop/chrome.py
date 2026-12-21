@@ -1,5 +1,6 @@
 """Line icons drawn at high resolution for the Windows floating bar."""
 
+import contextlib
 from functools import lru_cache
 
 from PySide6.QtCore import QByteArray, QRectF, QSize, Qt, Signal
@@ -146,9 +147,7 @@ class Status(QLabel):
             self.style().polish(self)
         super().setText(text)
         if QAccessible is not None and QAccessibleValueChangeEvent is not None:
-            try:
+            with contextlib.suppress(TypeError, RuntimeError):
                 QAccessible.updateAccessibility(QAccessibleValueChangeEvent(self, text))
-            except (TypeError, RuntimeError):
-                pass
         self.changed.emit(text)
 
