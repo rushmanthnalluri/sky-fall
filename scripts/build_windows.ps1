@@ -27,7 +27,7 @@ Copy-Item clients/target/release/skyfall-surface.exe build/v2/
 Protect-Artifact "build/v2/skyfall-surface.exe"
 $sha=(Get-FileHash build/v2/skyfall-surface.exe).Hash.ToLower()
 Set-Content build/v2/skyfall_manifest.py "SHA256='$sha'" -Encoding ascii
-python -m PyInstaller --noconfirm --windowed --noupx --collect-binaries vosk --hidden-import _cffi_backend --copy-metadata google-genai --copy-metadata keyring --hidden-import keyring.backends.Windows --add-data "$PWD/$model;speech" --add-data "$PWD/src/skyfall/desktop/*.qss;skyfall/desktop" --add-data "$PWD/src/skyfall/desktop/*.svg;skyfall/desktop" --name Skyfall --paths src --paths build/v2 --specpath build/v2 --workpath build/v2/cache --distpath build/v2/output --add-binary "$PWD\build\v2\skyfall-surface.exe;." --add-data "$PWD\LICENSE;." src/skyfall/__main__.py
+python -m PyInstaller --noconfirm --windowed --noupx --collect-binaries vosk --hidden-import _cffi_backend --hidden-import win32timezone --copy-metadata google-genai --copy-metadata keyring --hidden-import keyring.backends.Windows --add-data "$PWD/$model;speech" --add-data "$PWD/src/skyfall/desktop/*.qss;skyfall/desktop" --add-data "$PWD/src/skyfall/desktop/*.svg;skyfall/desktop" --name Skyfall --paths src --paths build/v2 --specpath build/v2 --workpath build/v2/cache --distpath build/v2/output --add-binary "$PWD\build\v2\skyfall-surface.exe;." --add-data "$PWD\LICENSE;." src/skyfall/__main__.py
 Assert-Exit
 Protect-Artifact "build/v2/output/Skyfall/Skyfall.exe"
 python scripts/package_msi.py

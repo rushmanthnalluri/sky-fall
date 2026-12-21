@@ -17,7 +17,7 @@ $env:PYTHONPATH = "$PWD\src;$work"
 $env:PYTHONUTF8 = '1'
 & $python -m PyInstaller --windowed --noupx --log-level WARN --name Skyfall --paths src --paths $work `
     --specpath $work --workpath "$work\cache" --distpath $output --collect-binaries vosk `
-    --hidden-import _cffi_backend --copy-metadata google-genai --copy-metadata keyring --hidden-import keyring.backends.Windows `
+    --hidden-import _cffi_backend --hidden-import win32timezone --copy-metadata google-genai --copy-metadata keyring --hidden-import keyring.backends.Windows `
     --add-data "$speech;speech" --add-binary "$helper;." `
     --add-data "$PWD\src\skyfall\desktop\*.qss;skyfall/desktop" `
     --add-data "$PWD\src\skyfall\desktop\*.svg;skyfall/desktop" `

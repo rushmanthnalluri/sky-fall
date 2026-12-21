@@ -26,15 +26,25 @@ def check(app):
 
     def run(binding):
         try:
+            import pywintypes
             import sounddevice as sd
+            import win32timezone
             from keyring.backends.Windows import WinVaultKeyring
             from PIL import Image
 
             from skyfall.audio.local import Decoder, recognizer
             from skyfall.desktop.practice import GREETING
+            from skyfall.desktop.store import vault
             from skyfall.runtime.gemini import Step, client
 
+            # Verify pywin32's lazy CredRead timezone dependency is bundled.
+            win32timezone.TimeZoneInfo.utc()
             WinVaultKeyring()
+            try:
+                vault("model/NVIDIA")
+            except pywintypes.error as cred_error:
+                if cred_error.winerror != 1168:
+                    raise
             Image.new("RGB", (2, 2))
             Step(action="type_text", text=GREETING, target="field", expected_change="greeting", reason="check")
             with client("fixture-only") as sdk:
