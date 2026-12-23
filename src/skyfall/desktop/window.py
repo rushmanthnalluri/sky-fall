@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from skyfall.desktop.verify import guard
-from skyfall.runtime.engine import Engine
+from skyfall.runtime.engine import APPROVAL_SECONDS, Engine
 from skyfall.runtime.hosted import HOSTED, HostedEndpoint
 from skyfall.runtime.planner import Planner
 from skyfall.runtime.providers import PROVIDERS
@@ -95,7 +95,7 @@ class Bar(QWidget):
     inventory = Signal(int, object)
     review_request = Signal(object)
     recorded = Signal(object)
-    consent = Signal(str, object)
+    consent = Signal(str, object, float)
 
     def __init__(self):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
@@ -1513,13 +1513,14 @@ class Bar(QWidget):
             self.review_panel = None
             ticket["event"].set()
 
-    def confirm(self, text, state):
-        self.voice.ask(text, state)
+    def confirm(self, text, state, expires):
+        self.voice.ask(text, state, expires)
 
     def approve(self, text):
         state = [threading.Event(), False]
-        self.consent.emit(text, state)
-        return state[0].wait(30) and state[1]
+        expires = time.monotonic() + APPROVAL_SECONDS
+        self.consent.emit(text, state, expires)
+        return state[0].wait(max(0, expires - time.monotonic())) and state[1]
 
     def toggle(self):
         if self.steps is None:
