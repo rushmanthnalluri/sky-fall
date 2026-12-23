@@ -107,6 +107,14 @@ def _rank_controls(nodes, label):
     return []
 
 
+def _control_key(node):
+    # Each command starts a new helper. Tree IDs alone are local to one observation.
+    return (
+        node.get("id"), node.get("role"), node.get("aid"), node.get("name"),
+        node.get("parent"), tuple(node["rect"]),
+    )
+
+
 def _select_windows(bar, targets):
     bar.refresh()
     bar.targets.clearSelection()
@@ -273,6 +281,26 @@ class Control(QObject):
         for h, (_, app) in items.items():
             choices.extend([(Path(app).stem, h), (gui.GetWindowText(h), h)])
         return items[match(name.removesuffix(" dialog"), choices)]
+
+    def _number_controls(self, binding, nodes, separator):
+        title = gui.GetWindowText(binding["hwnd"])
+        target = (binding.copy(), title)
+        self.last_controls = [(target, _control_key(node)) for node in nodes]
+        # All ten entries must fit in the 280-character spoken status.
+        return separator.join(
+            f"{i} {' '.join(node['name'].split())[:24]}" for i, node in enumerate(nodes, 1)
+        )
+
+    def _numbered_control(self, binding, nodes, number):
+        if not 1 <= number <= len(self.last_controls):
+            raise RuntimeError("Say list controls first")
+        target, key = self.last_controls[number - 1]
+        if target == (binding, gui.GetWindowText(binding["hwnd"])):
+            matches = [n for n in nodes if not _is_sensitive_node(n) and _control_key(n) == key]
+            if len(matches) == 1:
+                return matches[0]
+        self.last_controls = []
+        raise RuntimeError("Window or control changed. Say list controls again.")
 
     def execute(self, text, confidence, started, *, typed=False, held=False):
         bar = self.bar
@@ -714,6 +742,8 @@ class Control(QObject):
                 raise RuntimeError("Switch to the target application first")
             b, app = target
             if cmd in ("read screen", "read focused", "list controls"):
+                if cmd == "list controls":
+                    self.last_controls = []
                 bar.status.setText("Reading screen…")
                 bar.surface = Surface()
                 bar.engine = None
@@ -740,11 +770,7 @@ class Control(QObject):
                             listed = _collect_readable(nodes, actionable_only=True, limit=10)
                             if not listed:
                                 listed = _collect_readable(nodes, actionable_only=False, limit=10)
-                            self.last_controls = [n.copy() for n in listed]
-                            msg = (
-                                ". ".join(f"{i + 1} {n['name'].strip()[:30]}" for i, n in enumerate(listed))
-                                or "No controls found"
-                            )
+                            msg = self._number_controls(b, listed, ". ") or "No controls found"
                         else:
                             visible = _collect_readable(nodes, actionable_only=False, limit=12)
                             msg = (
@@ -861,30 +887,17 @@ class Control(QObject):
                             label = args["label"]
                             num_str = digits(label)
                             if op == "label" and num_str.isdigit():
-                                idx = int(num_str) - 1
-                                if not 0 <= idx < len(self.last_controls):
-                                    raise RuntimeError("Say list controls first")
-                                saved = self.last_controls[idx]
-                                exact_id = [
-                                    n for n in nodes
-                                    if n.get("id") == saved.get("id")
-                                    and n.get("name") == saved.get("name")
-                                    and n.get("role") == saved.get("role")
-                                    and n.get("aid") == saved.get("aid")
-                                ]
-                                if len(exact_id) != 1:
-                                    raise RuntimeError("Control changed. Say list controls again.")
-                                n = exact_id[0]
+                                n = self._numbered_control(b, nodes, int(num_str))
                             else:
                                 candidates = nodes if op == "label" else [n for n in nodes if n.get("id")]
                                 hits = _rank_controls(candidates, label)
                                 if not hits:
                                     raise RuntimeError("No matching control")
                                 if len(hits) != 1:
-                                    self.last_controls = [h.copy() for h in hits[:10]]
-                                    choices = ", ".join(
-                                        f"{i + 1} {h['name'].strip()[:25]}" for i, h in enumerate(hits[:5])
-                                    )
+                                    readable = [h for h in hits if not _is_sensitive_node(h)]
+                                    choices = self._number_controls(b, readable[:5], ", ")
+                                    if not choices:
+                                        raise RuntimeError("No readable control. Say list controls again.")
                                     raise RuntimeError(f"Multiple matches: {choices}. Say click <number>.")
                                 n = hits[0]
                             if op == "focus_label":
