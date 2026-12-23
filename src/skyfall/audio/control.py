@@ -1,4 +1,5 @@
 import ctypes
+import math
 import re
 import threading
 import time
@@ -11,7 +12,7 @@ from skyfall.desktop import catalog
 from skyfall.desktop.catalog import activate, discover, launch
 from skyfall.desktop.overlay import exclude_from_capture
 from skyfall.desktop.store import directory, load, vault
-from skyfall.runtime.engine import Engine
+from skyfall.runtime.engine import APPROVAL_SECONDS, Engine
 from skyfall.runtime.surface import Surface, gui, windows
 
 from .commands import SCROLL, command, confirmation, format_dictation, match, open_target, shortcut
@@ -140,8 +141,6 @@ class Control(QObject):
         self.continuous = False
         self.pending = None
         self._pending_prompt = ""
-        self._pending_extended = False
-        self._pending_created = 0.0
         self._pending_callback = None
         self.held_target = None
         self.paused = False
@@ -155,11 +154,15 @@ class Control(QObject):
             initial_mode = "wake"
         self.speech = Speech(self.received.emit, bar.done.emit, self.held.emit, initial_mode)
 
-    def ask(self, text, state):
-        if self.pending:
+    def ask(self, text, state, expires=None):
+        now = time.monotonic()
+        if expires is None:
+            expires = now + APPROVAL_SECONDS
+        if self.pending or now >= expires:
             state[0].set()
             return
         panel = QFrame()
+        request = [state, panel, None, expires]
         panel.setObjectName("panel")
         panel.setWindowFlags(
             Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
@@ -186,7 +189,7 @@ class Control(QObject):
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
-        head = QLabel("Approval needed · Say confirm / cancel or click (30 s)")
+        head = QLabel()
         head.setObjectName("heading")
         body = QLabel(text)
         body.setTextFormat(Qt.PlainText)
@@ -197,22 +200,20 @@ class Control(QObject):
         actions.addStretch(1)
         cancel_btn = QPushButton("Cancel")
         cancel_btn.setObjectName("stop")
-        cancel_btn.clicked.connect(lambda: self.answer(False))
+        cancel_btn.clicked.connect(lambda: self.answer(False, request))
         approve_btn = QPushButton("Approve")
         approve_btn.setObjectName("primary")
-        approve_btn.clicked.connect(lambda: self.answer(True))
+        approve_btn.clicked.connect(lambda: self.answer(True, request))
         actions.addWidget(cancel_btn)
         actions.addWidget(approve_btn)
         lay.addLayout(actions)
+        self.pending = request
+        self._pending_callback = None
+        self._update_deadline(request, head)
+        if self.pending is not request:
+            return
         panel.show()
         exclude_from_capture(panel)
-        now = time.monotonic()
-        request = [state, panel, None, now + 30]
-        self.pending = request
-        self._pending_created = now
-        self._pending_extended = False
-        self._pending_callback = None
-        QTimer.singleShot(30000, lambda r=request: self._expire_pending(r))
         lines = text.splitlines()
         app_label = Path(lines[0]).stem if lines else "App"
         head_line = lines[2] if len(lines) > 2 else (lines[1] if len(lines) > 1 else "")
@@ -223,23 +224,29 @@ class Control(QObject):
             lambda timestamp, r=request: r.__setitem__(2, timestamp),
         )
 
-    def _expire_pending(self, request):
+    def _update_deadline(self, request, head):
         if self.pending is not request:
             return
         remaining = request[3] - time.monotonic()
-        if remaining > 0.05:
-            QTimer.singleShot(max(100, int(remaining * 1000)), lambda r=request: self._expire_pending(r))
+        if remaining <= 0:
+            self.answer(False)
             return
-        self.answer(False)
+        seconds = math.ceil(remaining)
+        head.setText(f"Approval needed · Say confirm / cancel or click ({seconds} s)")
+        # Recalculate from the absolute deadline even if Qt delivered a tick late.
+        delay = max(1, math.ceil((remaining - (seconds - 1)) * 1000))
+        QTimer.singleShot(delay, head, lambda: self._update_deadline(request, head))
 
-    def answer(self, allow):
+    def answer(self, allow, request=None):
+        if request is not None and self.pending is not request:
+            return
         if self.pending:
-            state, panel, _, _ = self.pending
+            state, panel, _, expires = self.pending
+            # The event loop may deliver a button click before an overdue timer.
+            allow = allow and time.monotonic() < expires
             on_resolve = self._pending_callback
             self.pending = None
             self._pending_prompt = ""
-            self._pending_extended = False
-            self._pending_created = 0.0
             self._pending_callback = None
             if hasattr(self.speech, "hush"):
                 self.speech.hush()
@@ -317,6 +324,9 @@ class Control(QObject):
             return
         if self.pending:
             pending_cmd = cmd or " ".join(text.lower().split())
+            if time.monotonic() >= self.pending[3] and pending_cmd not in ("stop", "cancel"):
+                self.answer(False)
+                return
             if confirmation(pending_cmd, confidence, started, *self.pending[2:]):
                 self.answer(True)
                 return
@@ -340,14 +350,6 @@ class Control(QObject):
                 return
             if pending_cmd in ("repeat", "read details"):
                 request = self.pending
-                if not self._pending_extended:
-                    self._pending_extended = True
-                    new_expiry = min(self._pending_created + 60.0, time.monotonic() + 30.0)
-                    request[3] = new_expiry
-                    QTimer.singleShot(
-                        max(100, int((new_expiry - time.monotonic()) * 1000)),
-                        lambda r=request: self._expire_pending(r),
-                    )
                 if self._pending_prompt:
                     cb = (
                         (lambda timestamp, r=request: r.__setitem__(2, timestamp))

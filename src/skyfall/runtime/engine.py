@@ -14,6 +14,7 @@ from .planner import ANNOTATIONS, ImageScreeningUnavailable, validate
 from .policy import decide
 from .surface import excluded, gui, identity
 
+APPROVAL_SECONDS = 30
 SPATIAL = {"click", "hover", "drag", "scroll"}
 _EXPLORER_MUTATING_CHORDS = {"delete", "shift+delete", "backspace", "ctrl+x", "ctrl+v", "f2"}
 _EXPLORER_MUTATING_LABEL_RE = re.compile(
@@ -306,7 +307,7 @@ class Engine:
             node = self._same_editor(obs, fresh, node)
             obs = fresh
         if decision == "confirm":
-            start = time.monotonic()
+            expires = time.monotonic() + APPROVAL_SECONDS
             target_label = node["name"] if node else "Window"
             prompt = f"{app}\n{gui.GetWindowText(b['hwnd'])}\n{target_label} · {op}\n" + (
                 "Stored secret" if secret else str(args)
@@ -322,12 +323,12 @@ class Engine:
                     + context[max(0, financial.start() - 80) : financial.end() + 140]
                 )
             with self.steering.approval():
-                approved = self.approve(prompt) and time.monotonic() - start <= 30
+                approved = self.approve(prompt) and time.monotonic() < expires
                 if self.audit:
                     self.audit(op, "Approved once" if approved else "Rejected or expired", "Pending" if approved else "No input")
                 if not approved:
                     raise RuntimeError("Approval denied or expired")
-            self._check_approval(b, obs, node, point, start + 30)
+            self._check_approval(b, obs, node, point, expires)
         if self.surface.cancelled.is_set():
             raise RuntimeError("Stopped")
         guard(b)

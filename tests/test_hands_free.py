@@ -84,9 +84,9 @@ def test_confirmation_never_self_cancels_on_noise_or_repeat(monkeypatch):
         bar.voice.execute("skyfall background chatter", 0.70, time.monotonic())
         assert bar.voice.pending is not None and not state[0].is_set()
 
-        # Repeat keeps prompt open and extends expiry once (capped at 60s).
+        # Repeat reads the prompt again within the original approval window.
         bar.voice.execute("skyfall repeat", 0.90, time.monotonic())
-        assert bar.voice.pending is not None and bar.voice.pending[3] >= old_expiry
+        assert bar.voice.pending is not None and bar.voice.pending[3] == old_expiry
 
         # Pause/quiet keep prompt open.
         bar.voice.execute("pause", 0.95, time.monotonic())
